@@ -193,3 +193,17 @@ async def test_validate_answers_503_when_the_validator_fails():
     r = await client.post("/validate", files=files("good.csv"))
     assert r.status_code == 503
     assert "cannot be checked" in r.json()["detail"]
+
+
+async def test_skipped_files_show_in_the_answer_and_the_pr():
+    repo = FakeRepo()
+    pipeline = Pipeline(validate, GitHubPRSink(repo, base="main"))
+    app = FastAPI()
+    app.include_router(contribution_router(pipeline, allow=["*.csv"], skip=["*.jpg"]))
+    client = httpx.AsyncClient(transport=httpx.ASGITransport(app), base_url="http://t")
+    up = files("good.csv") + [("files", ("photo.jpg", b"\xff\xd8", "image/jpeg"))]
+    r = await client.post("/contributions", files=up, data=PERSON)
+    assert r.status_code == 201
+    assert [i["file"] for i in r.json()["issues"]] == ["photo.jpg"]
+    assert "photo.jpg" in repo.pulls[0]["body"]
+    assert list(repo.commits[0]["files"]) == [f"submissions/{r.json()['id']}/good.csv"]

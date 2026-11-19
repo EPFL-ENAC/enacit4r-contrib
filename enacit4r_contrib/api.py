@@ -148,7 +148,7 @@ def contribution_router(
             return _detail(429, "Too many contributions from you. Try again later.")
         seen.append(now)
         try:
-            report, receipt = await pipeline.submit(bundle, contributor)
+            report, receipt = await pipeline.submit(bundle, contributor, issues)
         except QueueFull:
             return _detail(
                 429, "Too many contributions wait for review. Try again later."

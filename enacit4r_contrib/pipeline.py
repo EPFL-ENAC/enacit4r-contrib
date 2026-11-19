@@ -72,10 +72,14 @@ class Pipeline:
         return Report(list(await self.validate(bundle)))
 
     async def submit(
-        self, bundle: Bundle, contributor: Contributor
+        self, bundle: Bundle, contributor: Contributor, intake: list[Issue] = ()
     ) -> tuple[Report, Receipt | None]:
-        """Validate, then submit. An invalid bundle never reaches the sink."""
-        report = await self.check(bundle)
+        """Validate, then submit. An invalid bundle never reaches the sink.
+
+        `intake` holds the issues found while reading the upload (skipped
+        files): they join the report, so the sink can show them to a reviewer.
+        """
+        report = Report([*intake, *(await self.check(bundle)).issues])
         if not report.valid:
             return report, None
         if await self.sink.open_count() >= self.max_open:
