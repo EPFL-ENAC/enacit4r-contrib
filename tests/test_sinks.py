@@ -59,6 +59,7 @@ async def test_pr_body_lists_files_warnings_and_cannot_ping():
     await make_sink(repo).submit(BUNDLE, ADA, REPORT)
     body = repo.pulls[0]["body"]
     assert "@octocat" not in body
+    assert "ada@example.org" in body  # an address is not a mention
     assert "> Hi @​octocat," in body
     assert "<details>" in body and "`curves/c1.csv`" in body
     assert "- unusual value (file specimens.csv, row 2, column id)" in body

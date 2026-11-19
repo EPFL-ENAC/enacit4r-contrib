@@ -10,8 +10,8 @@ import tarfile
 import zipfile
 from collections.abc import Iterator
 
-from enacit4r_contrib import Bundle
 from enacit4r_contrib.issues import Issue
+from enacit4r_contrib.pipeline import Bundle
 
 JUNK_NAMES = {".DS_Store", "Thumbs.db", "desktop.ini"}
 

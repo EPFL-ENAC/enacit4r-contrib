@@ -24,7 +24,8 @@ def slug(value: str) -> str:
 
 def _no_mentions(text: str) -> str:
     """Break "@login" with a zero-width space so the PR body pings nobody."""
-    return text.replace("@", "@​")
+    # Only an "@" that starts a word is a mention: e-mail addresses stay intact.
+    return re.sub(r"(?<![\w.])@", "@\u200b", text)
 
 
 def build_pr_body(
