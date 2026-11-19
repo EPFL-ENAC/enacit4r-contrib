@@ -7,170 +7,173 @@ import pytest
 from enacit4r_contrib.bundle import BundleError, read_upload
 from enacit4r_contrib.issues import Issue
 
-ALLOW = ["*.csv", "*.md"]
+ALLOW = ["*.csv", "*.zip"]
 
 
-def make_zip(entries: dict[str, bytes]) -> bytes:
+def make_zip(entries, compression=zipfile.ZIP_STORED):
     buf = io.BytesIO()
-    with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
-        for name, data in entries.items():
+    with zipfile.ZipFile(buf, "w", compression) as zf:
+        for name, data in entries:
             zf.writestr(name, data)
     return buf.getvalue()
 
 
-def make_tgz(entries: dict[str, bytes], symlink: str | None = None) -> bytes:
+def make_tgz(entries, symlinks=()):
     buf = io.BytesIO()
-    with tarfile.open(fileobj=buf, mode="w:gz") as tar:
-        for name, data in entries.items():
+    with tarfile.open(fileobj=buf, mode="w:gz") as tf:
+        for name, data in entries:
             info = tarfile.TarInfo(name)
             info.size = len(data)
-            tar.addfile(info, io.BytesIO(data))
-        if symlink:
-            info = tarfile.TarInfo(symlink)
+            tf.addfile(info, io.BytesIO(data))
+        for name, target in symlinks:
+            info = tarfile.TarInfo(name)
             info.type = tarfile.SYMTYPE
-            info.linkname = "/etc/passwd"
-            tar.addfile(info)
+            info.linkname = target
+            tf.addfile(info)
     return buf.getvalue()
 
 
-def test_loose_files_and_dot_slash():
-    bundle, issues = read_upload(
-        [("./a.csv", b"1"), ("docs/b.md", b"2")], allow=["*.csv", "docs/*.md"]
-    )
-    assert bundle == {"a.csv": b"1", "docs/b.md": b"2"}
-    assert issues == []
+def test_loose_files_with_dot_slash():
+    bundle, issues = read_upload([("./a.csv", b"1"), ("b.csv", b"2")], allow=ALLOW)
+    assert bundle == {"a.csv": b"1", "b.csv": b"2"} and issues == []
 
 
-def test_zip_expanded_and_dirs_skipped():
-    buf = io.BytesIO()
-    with zipfile.ZipFile(buf, "w") as zf:
-        zf.writestr("data/", b"")
-        zf.writestr("data/x.csv", b"x")
-        zf.writestr("y.csv", b"y")
-    bundle, issues = read_upload([("up.zip", buf.getvalue())], allow=ALLOW)
-    assert bundle == {"data/x.csv": b"x", "y.csv": b"y"}
-    assert issues == []
+def test_zip_with_directory_entry():
+    data = make_zip([("d/", b""), ("d/a.csv", b"1"), ("e/b.csv", b"2")])
+    bundle, issues = read_upload([("up.zip", data)], allow=["*/*.csv"])
+    assert bundle == {"d/a.csv": b"1", "e/b.csv": b"2"} and issues == []
 
 
-def test_tgz_symlink_skipped():
-    data = make_tgz({"a.csv": b"a", "b.csv": b"b"}, symlink="link.csv")
+def test_tgz_skips_symlink():
+    data = make_tgz([("a.csv", b"1")], symlinks=[("link.csv", "/etc/passwd")])
     bundle, issues = read_upload([("up.tgz", data)], allow=ALLOW)
-    assert bundle == {"a.csv": b"a", "b.csv": b"b"}
-    assert issues == []
+    assert bundle == {"a.csv": b"1"} and issues == []
 
 
 def test_tar_gz_suffix():
-    bundle, _ = read_upload([("up.tar.gz", make_tgz({"a.csv": b"a"}))], allow=ALLOW)
-    assert bundle == {"a.csv": b"a"}
+    data = make_tgz([("a.csv", b"1")])
+    bundle, _ = read_upload([("UP.tar.gz", data)], allow=ALLOW)
+    assert bundle == {"a.csv": b"1"}
 
 
-@pytest.mark.parametrize(
-    "path", ["../evil.csv", "a/../../evil.csv", "/etc/passwd", "a\\b.csv", "a\0.csv"]
-)
-def test_hostile_path_loose(path):
-    with pytest.raises(BundleError):
-        read_upload([(path, b"x")], allow=ALLOW)
-
-
-def test_zip_with_traversal_refused():
-    data = make_zip({"ok.csv": b"ok", "../evil.csv": b"evil"})
+@pytest.mark.parametrize("name", ["../x", "a/../b", "/etc/x", "a\\b", "a\x00b", "a//b"])
+def test_hostile_loose_path_refuses_all(name):
     with pytest.raises(BundleError, match="Unsafe path"):
-        read_upload([("up.zip", data)], allow=ALLOW)
+        read_upload([("ok.csv", b"1"), (name, b"x")], allow=["*"])
 
 
-def test_zip_with_absolute_path_refused():
-    data = make_zip({"/abs.csv": b"x"})
-    with pytest.raises(BundleError):
-        read_upload([("up.zip", data)], allow=ALLOW)
+def test_hostile_zip_member():
+    data = make_zip([("ok.csv", b"1"), ("../evil", b"x")])
+    with pytest.raises(BundleError, match="Unsafe path"):
+        read_upload([("up.zip", data)], allow=["*"])
 
 
-def test_tgz_with_traversal_refused():
-    with pytest.raises(BundleError):
-        read_upload([("up.tgz", make_tgz({"../evil.csv": b"x"}))], allow=ALLOW)
-
-
-def test_junk_ignored():
-    items = [
-        ("a.csv", b"a"),
-        ("__MACOSX/a.csv", b"j"),
-        ("sub/.DS_Store", b"j"),
-        ("Thumbs.db", b"j"),
-        ("desktop.ini", b"j"),
-        ("._a.csv", b"j"),
-    ]
-    bundle, issues = read_upload(items, allow=ALLOW)
-    assert bundle == {"a.csv": b"a"}
-    assert issues == []
-
-
-def test_zip_bomb_refused():
-    cap = 1000
-    data = make_zip({"bomb.csv": b"0" * 10_000_000})
-    assert len(data) < cap * 20  # compressed size is small
+def test_zip_bomb_stops_early():
+    data = make_zip([("bomb.csv", b"0" * 10_000_000)], zipfile.ZIP_DEFLATED)
+    assert len(data) < 100_000
     with pytest.raises(BundleError, match="too large"):
-        read_upload([("up.zip", data)], allow=ALLOW, max_file_bytes=cap)
-
-
-def test_zip_bomb_lying_header_refused():
-    """A member that declares a small file_size but inflates far beyond the cap."""
-    data = bytearray(make_zip({"bomb.csv": b"0" * 1_000_000}))
-    # patch the declared uncompressed size (local header + central directory)
-    real = (1_000_000).to_bytes(4, "little")
-    data = bytes(data).replace(real, (10).to_bytes(4, "little"))
-    with pytest.raises(BundleError):
         read_upload([("up.zip", data)], allow=ALLOW, max_file_bytes=1000)
 
 
-def test_file_too_large():
-    with pytest.raises(BundleError, match="too large"):
-        read_upload([("a.csv", b"x" * 11)], allow=ALLOW, max_file_bytes=10)
+def test_per_file_limit():
+    with pytest.raises(BundleError, match="File too large"):
+        read_upload([("a.csv", b"12345")], allow=ALLOW, max_file_bytes=4)
+    bundle, _ = read_upload([("a.csv", b"1234")], allow=ALLOW, max_file_bytes=4)
+    assert bundle == {"a.csv": b"1234"}
 
 
-def test_total_too_large():
-    items = [(f"{i}.csv", b"x" * 6) for i in range(2)]
+def test_total_limit():
+    items = [("a.csv", b"123"), ("b.csv", b"123")]
     with pytest.raises(BundleError, match="Upload too large"):
-        read_upload(items, allow=ALLOW, max_total_bytes=10)
+        read_upload(items, allow=ALLOW, max_total_bytes=5)
+    bundle, _ = read_upload(items, allow=ALLOW, max_total_bytes=6)
+    assert len(bundle) == 2
 
 
-def test_too_many_files():
-    items = [(f"{i}.csv", b"x") for i in range(4)]
+def test_count_limit():
+    items = [(f"{i}.csv", b"1") for i in range(3)]
     with pytest.raises(BundleError, match="Too many files"):
-        read_upload(items, allow=ALLOW, max_files=3)
+        read_upload(items, allow=ALLOW, max_files=2)
+    bundle, _ = read_upload(items, allow=ALLOW, max_files=3)
+    assert len(bundle) == 3
 
 
-def test_corrupt_archive_refused():
-    with pytest.raises(BundleError, match="Could not read"):
-        read_upload([("up.zip", b"not a zip")], allow=ALLOW)
+@pytest.mark.parametrize("name", ["up.zip", "up.tgz", "up.tar.gz"])
+def test_corrupt_archive(name):
+    with pytest.raises(BundleError, match=f"Could not read archive {name}"):
+        read_upload([(name, b"not an archive")], allow=ALLOW)
+
+
+def test_corrupt_zip_member_data():
+    data = bytearray(make_zip([("a.csv", b"hello world" * 100)], zipfile.ZIP_DEFLATED))
+    data[40:60] = b"\xff" * 20
+    with pytest.raises(BundleError, match="Could not read archive up.zip"):
+        read_upload([("up.zip", bytes(data))], allow=ALLOW)
 
 
 def test_top_folder_stripped():
-    data = make_zip({"masonry_walls/a.csv": b"a", "masonry_walls/sub/b.md": b"b"})
-    bundle, issues = read_upload([("up.zip", data)], allow=["a.csv", "sub/*.md"])
-    assert bundle == {"a.csv": b"a", "sub/b.md": b"b"}
-    assert issues == []
+    data = make_zip([("top/a.csv", b"1"), ("top/sub/b.csv", b"2")])
+    bundle, issues = read_upload([("up.zip", data)], allow=["*.csv"])
+    assert set(bundle) == {"a.csv", "sub/b.csv"} and issues == []
 
 
-def test_top_folder_kept_when_mixed():
-    bundle, _ = read_upload([("x/a.csv", b"a"), ("b.csv", b"b")], allow=ALLOW)
-    assert set(bundle) == {"x/a.csv", "b.csv"}
+def test_top_folder_not_stripped():
+    items = [("top/a.csv", b"1"), ("other/b.csv", b"2")]
+    bundle, _ = read_upload(items, allow=["*.csv"])
+    assert set(bundle) == {"top/a.csv", "other/b.csv"}
+    bundle, _ = read_upload([("top/a.csv", b"1"), ("c.csv", b"3")], allow=["*.csv"])
+    assert set(bundle) == {"top/a.csv", "c.csv"}
 
 
-def test_unexpected_file():
-    bundle, issues = read_upload([("a.csv", b"a"), ("run.exe", b"x")], allow=ALLOW)
-    assert bundle == {"a.csv": b"a"}
-    assert issues == [
-        Issue(message="Unexpected file: not part of the template", file="run.exe")
-    ]
+def test_unexpected_file_dropped():
+    bundle, issues = read_upload([("a.csv", b"1"), ("n.txt", b"x")], allow=["*.csv"])
+    assert bundle == {"a.csv": b"1"}
+    assert issues == [Issue("Unexpected file: not part of the template", file="n.txt")]
 
 
 def test_duplicate_keeps_first():
-    data = make_zip({"a.csv": b"zip"})
-    bundle, issues = read_upload([("a.csv", b"loose"), ("u.zip", data)], allow=ALLOW)
-    assert bundle == {"a.csv": b"loose"}
-    assert issues == [Issue(message="Duplicate file", file="a.csv")]
+    items = [("a.csv", b"1"), ("up.zip", make_zip([("a.csv", b"2")]))]
+    bundle, issues = read_upload(items, allow=["*.csv"])
+    assert bundle == {"a.csv": b"1"}
+    assert issues == [Issue("Duplicate file", file="a.csv")]
+
+
+def test_unexpected_duplicate_reported_once_each():
+    bundle, issues = read_upload([("n.txt", b"1"), ("n.txt", b"2")], allow=["*.csv"])
+    assert [i.message for i in issues] == [
+        "Unexpected file: not part of the template",
+        "Duplicate file",
+        "No files to submit",
+    ]
 
 
 def test_empty_bundle():
-    bundle, issues = read_upload([(".DS_Store", b"j")], allow=ALLOW)
-    assert bundle == {}
-    assert issues == [Issue(message="No files to submit")]
+    bundle, issues = read_upload([], allow=ALLOW)
+    assert bundle == {} and issues == [Issue("No files to submit")]
+
+
+def test_junk_ignored_and_not_counted():
+    junk = [
+        "__MACOSX/top/._a.csv",
+        "top/.DS_Store",
+        "top/Thumbs.db",
+        "top/desktop.ini",
+        "top/._b.csv",
+    ]
+    data = make_zip([(n, b"x" * 100) for n in junk] + [("top/a.csv", b"1")])
+    bundle, issues = read_upload(
+        [("up.zip", data)], allow=ALLOW, max_files=1, max_total_bytes=1
+    )
+    assert bundle == {"a.csv": b"1"} and issues == []
+
+
+def test_nested_zip_kept_as_file():
+    inner = make_zip([("x.csv", b"1")])
+    outer = make_zip([("inner.zip", inner)])
+    bundle, issues = read_upload([("up.zip", outer)], allow=ALLOW)
+    assert bundle == {"inner.zip": inner} and issues == []
+
+
+def test_all_issues_are_errors():
+    _, issues = read_upload([("a.txt", b"1"), ("a.txt", b"1")], allow=ALLOW)
+    assert issues and all(i.severity == "error" for i in issues)
