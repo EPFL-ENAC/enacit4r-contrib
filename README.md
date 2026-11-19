@@ -47,7 +47,9 @@ async def validate(bundle: dict[str, bytes]) -> list[Issue]:
     return []
 
 
-repo = GitHubRepo("EPFL-ENAC/my-dataset", app_id=..., private_key=..., installation_id=...)
+repo = GitHubRepo(
+    "EPFL-ENAC/my-dataset", app_id=..., private_key=..., installation_id=...
+)
 sink = GitHubPRSink(repo, base="dev", reviewers=["curator-login"])
 app.include_router(contribution_router(Pipeline(validate, sink), allow=ALLOW))
 ```
