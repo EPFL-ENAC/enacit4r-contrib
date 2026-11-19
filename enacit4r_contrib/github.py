@@ -73,8 +73,6 @@ class GitHubRepo:
         base: str,
         files: dict[str, bytes],
         message: str,
-        author_name: str,
-        author_email: str,
     ) -> str:
         git = self._gh.rest.git
         ref = await git.async_get_ref(self.owner, self.name, f"heads/{base}")
@@ -111,7 +109,6 @@ class GitHubRepo:
             message=message,
             tree=tree.json()["sha"],
             parents=[base_sha],
-            author={"name": author_name, "email": author_email},
         )
         sha = commit.json()["sha"]
         await git.async_create_ref(

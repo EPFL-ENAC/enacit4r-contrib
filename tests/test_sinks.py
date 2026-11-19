@@ -28,7 +28,7 @@ async def test_submit_commits_files_and_opens_a_pull():
     assert commit["files"] == {
         f"submissions/{receipt.id}/{path}": data for path, data in BUNDLE.items()
     }
-    assert (commit["author_name"], commit["author_email"]) == (ADA.name, ADA.email)
+    assert "author_name" not in commit  # the contributor is not the git author
     assert parse_trailers(commit["message"]) == {
         SUBMITTED_BY: ["Ada Lovelace <ada@example.org>"],
         INSTITUTION: ["EPFL"],

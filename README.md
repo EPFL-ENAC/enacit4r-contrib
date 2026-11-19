@@ -26,7 +26,7 @@ The library is a git dependency, pinned by tag, like `enacit4r-files`:
 dependencies = ["enacit4r-contrib[github]"]
 
 [tool.uv.sources]
-enacit4r-contrib = { git = "https://github.com/EPFL-ENAC/enacit4r-contrib", tag = "v0.1.0" }
+enacit4r-contrib = { git = "https://github.com/EPFL-ENAC/enacit4r-contrib", tag = "0.1.0" }
 ```
 
 A Docker build that installs a git dependency needs `git` in the build stage.

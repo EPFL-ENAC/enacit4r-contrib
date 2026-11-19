@@ -111,8 +111,6 @@ async def test_create_branch_commit_sends_binary_as_base64_on_base_tree(repo):
         "main",
         {"img.png": png, "a.csv": b"id\n1\n"},
         "msg",
-        "Ada",
-        "ada@example.org",
     )
     git = repo._gh.rest.git
     assert sha == "new-commit"
@@ -127,14 +125,14 @@ async def test_create_branch_commit_sends_binary_as_base64_on_base_tree(repo):
     assert base64.b64decode(git.blobs[entries["img.png"]["sha"]][0]) == png
     assert git.commit["tree"] == "new-tree"
     assert git.commit["parents"] == ["base-sha"]
-    assert git.commit["author"] == {"name": "Ada", "email": "ada@example.org"}
+    assert "author" not in git.commit  # the App is the author
     assert git.commit["message"] == "msg"
     assert git.ref == ("refs/heads/contrib/x", "new-commit")
 
 
 async def test_at_most_8_blob_uploads_in_flight(repo):
     files = {f"f{i}.txt": bytes([i]) for i in range(30)}
-    await repo.create_branch_commit("b", "main", files, "m", "n", "e@example.org")
+    await repo.create_branch_commit("b", "main", files, "m")
     assert repo._gh.rest.git.max_in_flight == 8
     assert len(repo._gh.rest.git.blobs) == 30
 

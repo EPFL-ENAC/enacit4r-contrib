@@ -21,11 +21,12 @@ class Repo(Protocol):
         base: str,
         files: dict[str, bytes],
         message: str,
-        author_name: str,
-        author_email: str,
     ) -> str:
         """Create `branch` from the head of `base` with one commit that adds
-        `files` (path -> bytes, text or binary). Return the commit sha."""
+        `files` (path -> bytes, text or binary). The authenticated identity
+        (the App or the token owner) is the author: a contributor is not a
+        verified GitHub user, so they are named in the message trailers only.
+        Return the commit sha."""
 
     async def open_pull(self, branch: str, base: str, title: str, body: str) -> PullRef:
         """Open a pull request from `branch` into `base`."""

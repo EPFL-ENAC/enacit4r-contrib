@@ -20,8 +20,8 @@ class FakeRepo:
 
     - files: default branch content, read by get_file when ref is None
     - branches: branch name -> its files (base content plus the commit)
-    - commits: one dict per commit (branch, base, message, author_name,
-      author_email, files)
+    - commits: one dict per commit (branch, base, message,
+      files)
     - pulls: one dict per pull request (number, branch, base, title, body, url, open)
     - reviewers: pull request number -> requested logins
     - fail_on: name of a method that raises RuntimeError instead of working
@@ -52,8 +52,6 @@ class FakeRepo:
         base: str,
         files: dict[str, bytes],
         message: str,
-        author_name: str,
-        author_email: str,
     ) -> str:
         self._maybe_fail("create_branch_commit")
         if branch in self.branches:
@@ -64,8 +62,6 @@ class FakeRepo:
                 branch=branch,
                 base=base,
                 message=message,
-                author_name=author_name,
-                author_email=author_email,
                 files=dict(files),
             )
         )

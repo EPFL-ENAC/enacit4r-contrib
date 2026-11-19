@@ -98,8 +98,6 @@ class GitHubPRSink:
                 self.base,
                 files,
                 build_commit_message(f"{self.title} from {c.name}", c),
-                c.name,
-                c.email,
             )
             pull = await self.repo.open_pull(
                 branch,
