@@ -1,5 +1,6 @@
 """Data contribution pipeline: intake, validation, submission."""
 
+from enacit4r_contrib.api import contribution_router
 from enacit4r_contrib.issues import Issue, Report
 from enacit4r_contrib.pipeline import (
     Bundle,
@@ -21,4 +22,5 @@ __all__ = [
     "Report",
     "Sink",
     "Validator",
+    "contribution_router",
 ]
