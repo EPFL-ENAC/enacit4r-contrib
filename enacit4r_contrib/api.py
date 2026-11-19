@@ -1,9 +1,10 @@
 """FastAPI router: the two HTTP endpoints of a data contribution.
 
-    app.include_router(contribution_router(pipeline, allow=["masonry_walls/**"]))
+    app.include_router(contribution_router(pipeline, allow=["02_fd_curve/*.csv"]))
 
 Both endpoints take multipart/form-data. Each upload part is field `files`; its
 filename carries the relative path ("masonry_walls/02_fd_curve/fd_curve_X.csv").
+`allow` globs match after read_upload strips a top folder shared by all files.
 """
 
 import json
@@ -59,6 +60,7 @@ def contribution_router(
     max_attempts, window = rate_limit
     # ponytail: in-process sliding window, per process and lost on restart;
     # use a shared store (Redis, database) when the app runs several replicas.
+    # Keys are never dropped: memory grows with distinct clients until restart.
     attempts: dict[str, deque[float]] = defaultdict(deque)
 
     async def read_files(form) -> tuple[dict, list]:
@@ -135,6 +137,9 @@ def contribution_router(
         intake = Report(issues)
         if not intake.valid:
             return JSONResponse(intake.to_dict(), status_code=422)
+        # Re-check after the awaits above: parallel requests passed the first check.
+        if len(seen) >= max_attempts:
+            return _detail(429, "Too many contributions from you. Try again later.")
         seen.append(now)
         try:
             report, receipt = await pipeline.submit(bundle, contributor)

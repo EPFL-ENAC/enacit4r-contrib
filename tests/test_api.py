@@ -168,3 +168,15 @@ async def test_rate_limit_keys_on_last_forwarded_for(first, second, expected):
         headers={"X-Forwarded-For": second},
     )
     assert (r1.status_code, r2.status_code) == (201, expected)
+
+
+async def test_nested_paths_keep_their_folders():
+    client, repo = make()
+    r = await client.post(
+        "/contributions", data=PERSON, files=files("walls/01/a.csv", "walls/02/b.csv")
+    )
+    assert r.status_code == 201, r.text
+    assert set(repo.commits[0]["files"]) == {
+        f"submissions/{r.json()['id']}/01/a.csv",
+        f"submissions/{r.json()['id']}/02/b.csv",
+    }
