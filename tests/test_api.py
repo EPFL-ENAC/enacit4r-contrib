@@ -180,3 +180,16 @@ async def test_nested_paths_keep_their_folders():
         f"submissions/{r.json()['id']}/01/a.csv",
         f"submissions/{r.json()['id']}/02/b.csv",
     }
+
+
+async def test_validate_answers_503_when_the_validator_fails():
+    async def broken(bundle):
+        raise RuntimeError("dataset unreachable")
+
+    app = FastAPI()
+    pipeline = Pipeline(broken, GitHubPRSink(FakeRepo(), base="main"))
+    app.include_router(contribution_router(pipeline, allow=["*.csv"]))
+    client = httpx.AsyncClient(transport=httpx.ASGITransport(app), base_url="http://t")
+    r = await client.post("/validate", files=files("good.csv"))
+    assert r.status_code == 503
+    assert "cannot be checked" in r.json()["detail"]

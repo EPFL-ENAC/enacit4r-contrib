@@ -102,7 +102,11 @@ def contribution_router(
             except BundleError as e:
                 return _detail(400, str(e))
         if bundle:
-            issues += (await pipeline.check(bundle)).issues
+            try:
+                issues += (await pipeline.check(bundle)).issues
+            except Exception:
+                log.exception("validator failed")
+                return _detail(503, "The files cannot be checked now. Try again later.")
         return Report(issues).to_dict()
 
     @router.post("/contributions", status_code=201)
