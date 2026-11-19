@@ -177,3 +177,13 @@ def test_nested_zip_kept_as_file():
 def test_all_issues_are_errors():
     _, issues = read_upload([("a.txt", b"1"), ("a.txt", b"1")], allow=ALLOW)
     assert issues and all(i.severity == "error" for i in issues)
+
+
+def test_skipped_files_are_dropped_with_a_warning():
+    bundle, issues = read_upload(
+        [("data.csv", b"a"), ("fig/photo.jpg", b"\xff\xd8")],
+        allow=["*.csv"],
+        skip=["*.jpg"],
+    )
+    assert list(bundle) == ["data.csv"]
+    assert [(i.file, i.severity) for i in issues] == [("fig/photo.jpg", "warning")]

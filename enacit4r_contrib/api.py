@@ -46,6 +46,7 @@ def contribution_router(
     *,
     enabled: bool = True,
     allow: list[str],
+    skip: list[str] = (),
     rate_limit: tuple[int, int] = (10, 3600),
     client_key: Callable[[Request], str] = default_client_key,
     max_files: int = 500,
@@ -89,6 +90,7 @@ def contribution_router(
         return read_upload(
             items,
             allow=allow,
+            skip=skip,
             max_files=max_files,
             max_file_bytes=max_file_bytes,
             max_total_bytes=max_total_bytes,

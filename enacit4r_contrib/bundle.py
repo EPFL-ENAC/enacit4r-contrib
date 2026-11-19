@@ -33,6 +33,7 @@ def read_upload(
     items: list[tuple[str, bytes]],
     *,
     allow: list[str],
+    skip: list[str] = (),
     max_files: int = 500,
     max_file_bytes: int = 50 * 2**20,
     max_total_bytes: int = 200 * 2**20,
@@ -67,6 +68,14 @@ def read_upload(
     for path, data in files:
         if path in seen:
             issues.append(Issue("Duplicate file", file=path))
+        elif any(fnmatch.fnmatchcase(path, glob) for glob in skip):
+            issues.append(
+                Issue(
+                    "Skipped: this upload does not take this file",
+                    file=path,
+                    severity="warning",
+                )
+            )
         elif not any(fnmatch.fnmatchcase(path, glob) for glob in allow):
             issues.append(Issue("Unexpected file: not part of the template", file=path))
         else:
