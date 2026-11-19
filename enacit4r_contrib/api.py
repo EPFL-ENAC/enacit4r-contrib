@@ -58,9 +58,9 @@ def contribution_router(
     """
     router = APIRouter()
     max_attempts, window = rate_limit
-    # ponytail: in-process sliding window, per process and lost on restart;
-    # use a shared store (Redis, database) when the app runs several replicas.
-    # Keys are never dropped: memory grows with distinct clients until restart.
+    # Sliding window kept in this process: lost on restart, and not shared
+    # between replicas (several replicas need a shared store such as Redis).
+    # Keys are never dropped, so memory grows with distinct clients.
     attempts: dict[str, deque[float]] = defaultdict(deque)
 
     async def read_files(form) -> tuple[dict, list]:
@@ -73,8 +73,8 @@ def contribution_router(
             name = part.filename or ""
             chunks: list[bytes] = []
             size = 0
-            # ponytail: Starlette spools each part to a temp file before we read
-            # it; cap the request body at the ingress to bound disk use too.
+            # Starlette spools each part to a temp file before this loop reads
+            # it: cap the request body at the ingress to bound disk use too.
             while chunk := await part.read(CHUNK):
                 size += len(chunk)
                 total += len(chunk)
