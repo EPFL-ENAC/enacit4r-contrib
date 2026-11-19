@@ -1,4 +1,4 @@
-"""Sinks: where a validated contribution goes."""
+"""A sink that submits each contribution as a GitHub pull request."""
 
 import logging
 import re
@@ -14,58 +14,57 @@ from enacit4r_contrib.trailers import build_commit_message
 
 log = logging.getLogger(__name__)
 
+_MENTION = re.compile(r"(?<![A-Za-z0-9_.])@")
+
 
 def slug(value: str) -> str:
-    """Lowercase ASCII, [a-z0-9-], at most 40 chars, never empty."""
     ascii_ = unicodedata.normalize("NFKD", value).encode("ascii", "ignore").decode()
-    s = re.sub(r"[^a-z0-9]+", "-", ascii_.lower())[:40].strip("-")
-    return s or "contribution"
+    cut = re.sub(r"[^a-z0-9]+", "-", ascii_.lower()).strip("-")[:40].strip("-")
+    return cut or "contribution"
 
 
-def _no_mentions(text: str) -> str:
-    """Break "@login" with a zero-width space so the PR body pings nobody."""
-    # Only an "@" that starts a word is a mention: e-mail addresses stay intact.
-    return re.sub(r"(?<![\w.])@", "@\u200b", text)
-
-
-def build_pr_body(
-    bundle: Bundle, contributor: Contributor, report: Report, folder: str
-) -> str:
+def build_pr_body(contributor: Contributor, paths: list[str], report: Report) -> str:
     c = contributor
     lines = [
-        "Data contribution submitted for review.",
+        "## Contributor",
         "",
-        f"- **Contributor**: {c.name} ({c.email})",
-        f"- **Institution**: {c.institution}",
+        f"- Name: {c.name}",
+        f"- Email: {c.email}",
+        f"- Institution: {c.institution}",
     ]
     if c.orcid:
-        lines.append(f"- **ORCID**: {c.orcid}")
+        lines.append(f"- ORCID: {c.orcid}")
     if c.note:
-        lines += ["", *[f"> {line}" for line in c.note.splitlines()]]
+        lines += ["", *(f"> {line}" for line in c.note.splitlines())]
     lines += [
         "",
-        f"<details><summary>{len(bundle)} file(s) in <code>{folder}</code></summary>",
+        f"<details><summary>Files ({len(paths)})</summary>",
         "",
-        *[f"- `{path}`" for path in sorted(bundle)],
+        *(f"- `{p}`" for p in paths),
         "",
         "</details>",
     ]
     warnings = [i for i in report.issues if i.severity == "warning"]
     if warnings:
-        lines += ["", "Warnings:", ""]
+        lines += ["", "## Warnings", ""]
         for w in warnings:
             where = ", ".join(
-                f"{k} {v}"
-                for k, v in (("file", w.file), ("row", w.row), ("column", w.column))
-                if v is not None
+                f"{label} {value}"
+                for label, value in (
+                    ("file", w.file),
+                    ("row", w.row),
+                    ("column", w.column),
+                )
+                if value is not None
             )
             lines.append(f"- {w.message}" + (f" ({where})" if where else ""))
     lines += ["", "Checked by enacit4r-contrib"]
-    return _no_mentions("\n".join(lines))
+    # A zero-width space after a word-initial "@" stops GitHub from pinging anyone.
+    return _MENTION.sub("@\u200b", "\n".join(lines))
 
 
 class GitHubPRSink:
-    """Commits the bundle to `folder/<id>/` on a new branch and opens a pull request."""
+    """Submits a contribution as one branch, one commit and one pull request."""
 
     def __init__(
         self,
@@ -82,7 +81,7 @@ class GitHubPRSink:
         self.base = base
         self.folder = folder
         self.branch_prefix = branch_prefix
-        self.reviewers = list(reviewers)
+        self.reviewers = reviewers
         self.title = title
         self.today = today
 
@@ -91,34 +90,35 @@ class GitHubPRSink:
     ) -> Receipt:
         c = contributor
         id_ = f"{self.today():%Y-%m-%d}-{slug(c.name)}-{secrets.token_hex(3)}"
-        folder = f"{self.folder}/{id_}"
         branch = self.branch_prefix + id_
-        files = {f"{folder}/{path}": data for path, data in bundle.items()}
-        message = build_commit_message(f"{self.title} from {c.name}", c)
+        files = {f"{self.folder}/{id_}/{path}": data for path, data in bundle.items()}
         try:
             await self.repo.create_branch_commit(
-                branch, self.base, files, message, c.name, c.email
+                branch,
+                self.base,
+                files,
+                build_commit_message(f"{self.title} from {c.name}", c),
+                c.name,
+                c.email,
             )
-            pr = await self.repo.open_pull(
+            pull = await self.repo.open_pull(
                 branch,
                 self.base,
                 f"{self.title}: {c.name} ({c.institution})",
-                build_pr_body(bundle, c, report, folder),
+                build_pr_body(c, list(bundle), report),
             )
         except Exception:
             try:
                 await self.repo.delete_branch(branch)
             except Exception:
-                log.exception(
-                    "could not delete branch %s after a failed submit", branch
-                )
+                log.exception("could not delete branch %s", branch)
             raise
         if self.reviewers:
             try:
-                await self.repo.request_reviewers(pr.number, self.reviewers)
+                await self.repo.request_reviewers(pull.number, list(self.reviewers))
             except Exception:
-                log.exception("could not request reviewers on PR #%s", pr.number)
-        return Receipt(id_, pr.url)
+                log.exception("could not request reviewers on #%s", pull.number)
+        return Receipt(id_, pull.url)
 
     async def open_count(self) -> int:
         heads = await self.repo.open_pull_heads()
