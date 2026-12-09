@@ -73,6 +73,34 @@ message = build_commit_message(
 removes each pair that has an empty value. `address(name, email)` gives
 `Name <email>`, and `split_address` gives the name and the email back.
 
+## Send photos to Git LFS
+
+A Git LFS file is a large file that a separate server stores. The
+commit holds only a small pointer file. Give the sink an `LfsStore`,
+and it uploads each file that matches a pattern before the commit:
+
+```python
+from enacit4r_contrib.lfs import LfsStore
+
+async def credentials():
+    return "git", await lfs_token()  # a short-lived token, for each upload
+
+lfs = LfsStore(
+    "https://enac-it-git-lfs.epfl.ch/api/EPFL-ENAC/my-data",
+    credentials,
+    ["submissions/**/*.jpg", "*.tif"],
+)
+sink = GitHubPRSink(repo, base="main", lfs=lfs)
+```
+
+- Copy the URL from the `[lfs] url` of the data repository's
+  `.lfsconfig`. For GitHub LFS, use
+  `https://github.com/<owner>/<repo>.git/info/lfs`.
+- Copy the patterns from the `filter=lfs` lines of `.gitattributes`.
+  If a pattern is missing, the file goes into git as a normal blob.
+- The store calls `credentials` for each upload. A token that expires
+  after a few minutes is correct.
+
 ## Write a different sink
 
 A `Sink` is a class with two async methods. You do not need to

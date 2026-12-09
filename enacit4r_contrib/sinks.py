@@ -6,12 +6,16 @@ import secrets
 import unicodedata
 from collections.abc import Callable, Sequence
 from datetime import date
+from typing import TYPE_CHECKING
 
 from enacit4r_contrib.issues import Report
 from enacit4r_contrib.pipeline import Bundle, Contributor, Receipt
 from enacit4r_contrib.repo import Repo
 from enacit4r_contrib.tables import TableError, TableMerge, merge_rows
 from enacit4r_contrib.trailers import build_commit_message
+
+if TYPE_CHECKING:
+    from enacit4r_contrib.lfs import LfsStore
 
 log = logging.getLogger(__name__)
 
@@ -78,6 +82,7 @@ class GitHubPRSink:
         title: str = "Data contribution",
         today: Callable[[], date] = date.today,
         table: TableMerge | None = None,
+        lfs: "LfsStore | None" = None,
     ):
         self.repo = repo
         self.base = base
@@ -87,6 +92,7 @@ class GitHubPRSink:
         self.title = title
         self.today = today
         self.table = table
+        self.lfs = lfs
 
     async def submit(
         self, bundle: Bundle, contributor: Contributor, report: Report
@@ -100,6 +106,8 @@ class GitHubPRSink:
             }
         else:
             files = await self._merged(bundle)
+        if self.lfs is not None:
+            files = await self.lfs.store(files)
         try:
             await self.repo.create_branch_commit(
                 branch,
