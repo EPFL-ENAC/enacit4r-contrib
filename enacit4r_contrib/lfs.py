@@ -82,10 +82,15 @@ def client_credentials(
     async def get() -> tuple[str, str]:
         c = client or httpx2.AsyncClient(timeout=timeout)
         try:
+            # In the form body, not as Basic auth: a client ID such as
+            # "lfs:EPFL-ENAC:write" holds colons, and Basic auth splits at the first.
             r = await c.post(
                 token_url,
-                data={"grant_type": "client_credentials"},
-                auth=httpx2.BasicAuth(client_id, client_secret),
+                data={
+                    "grant_type": "client_credentials",
+                    "client_id": client_id,
+                    "client_secret": client_secret,
+                },
             )
         finally:
             if client is None:

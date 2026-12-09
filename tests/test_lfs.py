@@ -4,6 +4,7 @@ import base64
 import hashlib
 import json
 from datetime import date
+from urllib.parse import parse_qsl
 
 import httpx2
 import pytest
@@ -198,7 +199,8 @@ async def test_client_credentials_gets_a_new_token_for_each_call():
     seen = []
 
     def sso(request):
-        seen.append((request.content, request.headers["authorization"]))
+        form = dict(parse_qsl(request.content.decode()))
+        seen.append((form, request.headers.get("authorization")))
         return httpx2.Response(200, json={"access_token": f"jwt{len(seen)}"})
 
     client = httpx2.AsyncClient(transport=httpx2.MockTransport(sso))
@@ -206,8 +208,13 @@ async def test_client_credentials_gets_a_new_token_for_each_call():
 
     assert await get() == ("git", "jwt1")
     assert await get() == ("git", "jwt2")
-    basic = "Basic " + base64.b64encode(b"lfs:org:write:s3cret").decode()
-    assert seen == [(b"grant_type=client_credentials", basic)] * 2
+    # The client ID keeps its colons: it goes in the form body, not in Basic auth.
+    form = {
+        "grant_type": "client_credentials",
+        "client_id": "lfs:org:write",
+        "client_secret": "s3cret",
+    }
+    assert seen == [(form, None)] * 2
 
 
 async def test_client_credentials_refused_raises():
