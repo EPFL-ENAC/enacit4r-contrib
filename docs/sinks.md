@@ -82,8 +82,10 @@ and it uploads each file that matches a pattern before the commit:
 ```python
 from enacit4r_contrib.lfs import LfsStore
 
+
 async def credentials():
     return "git", await lfs_token()  # a short-lived token, for each upload
+
 
 lfs = LfsStore(
     "https://enac-it-git-lfs.epfl.ch/api/EPFL-ENAC/my-data",
@@ -95,7 +97,8 @@ sink = GitHubPRSink(repo, base="main", lfs=lfs)
 
 - Copy the URL from the `[lfs] url` of the data repository's
   `.lfsconfig`. For GitHub LFS, use
-  `https://github.com/<owner>/<repo>.git/info/lfs`.
+  `https://github.com/<owner>/<repo>.git/info/lfs`. Nobody has tested
+  GitHub LFS with a GitHub App token yet.
 - Copy the patterns from the `filter=lfs` lines of `.gitattributes`.
   If a pattern is missing, the file goes into git as a normal blob.
 - The store calls `credentials` for each upload. A token that expires
