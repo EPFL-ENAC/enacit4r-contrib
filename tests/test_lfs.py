@@ -1,0 +1,244 @@
+"""LFS uploads against a fake LFS server (the batch API of the Git LFS spec)."""
+
+import base64
+import hashlib
+import json
+from datetime import date
+from urllib.parse import parse_qsl
+
+import httpx2
+import pytest
+
+from enacit4r_contrib import Contributor, Report
+from enacit4r_contrib.lfs import (
+    LfsError,
+    LfsStore,
+    client_credentials,
+    patterns,
+    pointer,
+    tracked,
+)
+from enacit4r_contrib.sinks import GitHubPRSink
+from enacit4r_contrib.testing import FakeRepo
+
+URL = "https://lfs.example/api/org/data"
+PHOTO = b"\xff\xd8 a jpeg"
+OID = hashlib.sha256(PHOTO).hexdigest()
+
+
+class FakeLfs:
+    """Keeps uploaded objects. Upload and verify go to the LFS host itself."""
+
+    def __init__(self, have=(), error=None):
+        self.objects = {o: b"" for o in have}
+        self.error = error
+        self.auth = []
+
+    def __call__(self, request: httpx2.Request) -> httpx2.Response:
+        self.auth.append(
+            (request.method, request.url.path, request.headers.get("authorization"))
+        )
+        if request.url.path.endswith("/objects/batch"):
+            body = json.loads(request.content)
+            assert body["operation"] == "upload"
+            out = []
+            for o in body["objects"]:
+                if self.error:
+                    out.append({**o, "error": {"code": 422, "message": self.error}})
+                elif o["oid"] in self.objects:
+                    out.append(o)
+                else:
+                    href = f"{URL}/object/{o['oid']}"
+                    out.append(
+                        {
+                            **o,
+                            "actions": {
+                                "upload": {"href": href},
+                                "verify": {"href": f"{URL}/verify"},
+                            },
+                        }
+                    )
+            return httpx2.Response(200, json={"objects": out})
+        if request.method == "PUT":
+            self.objects[request.url.path.rsplit("/", 1)[-1]] = request.content
+            return httpx2.Response(200)
+        if request.url.path.endswith("/verify"):
+            ok = json.loads(request.content)["oid"] in self.objects
+            return httpx2.Response(200 if ok else 404)
+        return httpx2.Response(404)
+
+
+def store(server, patterns=("submissions/**/*.jpg",)):
+    async def credentials():
+        return "git", "token"
+
+    client = httpx2.AsyncClient(transport=httpx2.MockTransport(server))
+    return LfsStore(URL, credentials, patterns, client=client)
+
+
+def test_pointer_matches_the_spec():
+    assert pointer(b"hello\n") == (
+        b"version https://git-lfs.github.com/spec/v1\n"
+        b"oid sha256:5891b5b522d5df086d0ff0b110fbd9d21bb4fc7163af34d08286a2e846f6be03\n"
+        b"size 6\n"
+    )
+
+
+@pytest.mark.parametrize(
+    "path, patterns, expected",
+    [
+        ("submissions/x/a.jpg", ["submissions/**/*.jpg"], True),
+        ("submissions/a.jpg", ["submissions/**/*.jpg"], True),
+        ("submissions/x/a.csv", ["submissions/**/*.jpg"], False),
+        ("other/x/a.jpg", ["submissions/**/*.jpg"], False),
+        ("deep/folder/scan.tif", ["*.tif"], True),
+        ("scan.TIF", ["*.tif"], False),
+        ("data/07_fig_setup/p.jpg", ["data/07_fig_setup/**"], True),
+    ],
+)
+def test_tracked(path, patterns, expected):
+    assert tracked(path, patterns) is expected
+
+
+async def test_store_uploads_tracked_files_and_commits_pointers():
+    server = FakeLfs()
+    files = {"submissions/x/a.jpg": PHOTO, "submissions/x/data.csv": b"id\n1\n"}
+
+    out = await store(server).store(files)
+
+    assert out == {
+        "submissions/x/a.jpg": pointer(PHOTO),
+        "submissions/x/data.csv": b"id\n1\n",
+    }
+    assert server.objects[OID] == PHOTO
+    basic = "Basic " + base64.b64encode(b"git:token").decode()
+    assert [a for _, _, a in server.auth] == [
+        basic,
+        basic,
+        basic,
+    ]  # batch, upload, verify
+
+
+async def test_an_object_the_server_has_is_not_uploaded_again():
+    server = FakeLfs(have=[OID])
+    await store(server).store({"submissions/x/a.jpg": PHOTO})
+    assert [m for m, _, _ in server.auth] == ["POST"]
+
+
+async def test_a_refused_object_raises():
+    with pytest.raises(LfsError, match="422 too big"):
+        await store(FakeLfs(error="too big")).store({"submissions/x/a.jpg": PHOTO})
+
+
+async def test_a_refused_batch_raises():
+    def forbidden(request):
+        return httpx2.Response(403, json={"message": "Insufficient permissions"})
+
+    with pytest.raises(LfsError, match="403: Insufficient permissions"):
+        await store(forbidden).store({"submissions/x/a.jpg": PHOTO})
+
+
+async def test_storage_on_another_host_gets_no_credentials():
+    seen = {}
+
+    def server(request):
+        seen[request.method] = request.headers.get("authorization")
+        if request.method == "POST":
+            href = "https://bucket.example/obj?signature=x"
+            return httpx2.Response(
+                200,
+                json={
+                    "objects": [
+                        {
+                            "oid": OID,
+                            "size": len(PHOTO),
+                            "actions": {"upload": {"href": href}},
+                        }
+                    ]
+                },
+            )
+        return httpx2.Response(200)
+
+    await store(server).store({"submissions/x/a.jpg": PHOTO})
+    assert seen["POST"] and seen["PUT"] is None
+
+
+async def test_the_sink_commits_the_pointer():
+    server = FakeLfs()
+    repo = FakeRepo()
+    sink = GitHubPRSink(
+        repo, base="main", today=lambda: date(2026, 12, 9), lfs=store(server)
+    )
+    ada = Contributor(name="Ada", email="ada@example.org", institution="EPFL")
+
+    receipt = await sink.submit(
+        {"photo.jpg": PHOTO, "data.csv": b"id\n"}, ada, Report([])
+    )
+
+    files = repo.commits[0]["files"]
+    assert files[f"submissions/{receipt.id}/photo.jpg"] == pointer(PHOTO)
+    assert files[f"submissions/{receipt.id}/data.csv"] == b"id\n"
+    assert server.objects[OID] == PHOTO
+
+
+def test_patterns_reads_the_lfs_lines_of_gitattributes():
+    text = (
+        "# Photos\n"
+        "data/07_fig_setup/** filter=lfs diff=lfs merge=lfs -text\n"
+        "*.csv text eol=lf\n"
+        "\n"
+        "submissions/**/*.jpg filter=lfs diff=lfs merge=lfs -text\n"
+    )
+    assert patterns(text) == ["data/07_fig_setup/**", "submissions/**/*.jpg"]
+
+
+TOKEN_URL = "https://sso.example/realms/r/protocol/openid-connect/token"
+
+
+async def test_client_credentials_gets_a_new_token_for_each_call():
+    seen = []
+
+    def sso(request):
+        form = dict(parse_qsl(request.content.decode()))
+        seen.append((form, request.headers.get("authorization")))
+        return httpx2.Response(200, json={"access_token": f"jwt{len(seen)}"})
+
+    client = httpx2.AsyncClient(transport=httpx2.MockTransport(sso))
+    get = client_credentials(TOKEN_URL, "lfs:org:write", "s3cret", client=client)
+
+    assert await get() == ("git", "jwt1")
+    assert await get() == ("git", "jwt2")
+    # The client ID keeps its colons: it goes in the form body, not in Basic auth.
+    form = {
+        "grant_type": "client_credentials",
+        "client_id": "lfs:org:write",
+        "client_secret": "s3cret",
+    }
+    assert seen == [(form, None)] * 2
+
+
+async def test_client_credentials_refused_raises():
+    def sso(request):
+        return httpx2.Response(401, json={"error": "unauthorized_client"})
+
+    client = httpx2.AsyncClient(transport=httpx2.MockTransport(sso))
+    get = client_credentials(TOKEN_URL, "id", "bad", client=client)
+    with pytest.raises(LfsError, match="401"):
+        await get()
+
+
+async def test_store_with_client_credentials_sends_the_token():
+    def sso(request):
+        return httpx2.Response(200, json={"access_token": "jwt"})
+
+    server = FakeLfs()
+    sso_client = httpx2.AsyncClient(transport=httpx2.MockTransport(sso))
+    lfs = LfsStore(
+        URL,
+        client_credentials(TOKEN_URL, "id", "secret", client=sso_client),
+        ["submissions/**/*.jpg"],
+        client=httpx2.AsyncClient(transport=httpx2.MockTransport(server)),
+    )
+    await lfs.store({"submissions/x/a.jpg": PHOTO})
+    basic = "Basic " + base64.b64encode(b"git:jwt").decode()
+    assert {a for _, _, a in server.auth} == {basic}
