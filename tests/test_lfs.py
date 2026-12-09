@@ -9,7 +9,14 @@ import httpx2
 import pytest
 
 from enacit4r_contrib import Contributor, Report
-from enacit4r_contrib.lfs import LfsError, LfsStore, pointer, tracked
+from enacit4r_contrib.lfs import (
+    LfsError,
+    LfsStore,
+    client_credentials,
+    patterns,
+    pointer,
+    tracked,
+)
 from enacit4r_contrib.sinks import GitHubPRSink
 from enacit4r_contrib.testing import FakeRepo
 
@@ -171,3 +178,60 @@ async def test_the_sink_commits_the_pointer():
     assert files[f"submissions/{receipt.id}/photo.jpg"] == pointer(PHOTO)
     assert files[f"submissions/{receipt.id}/data.csv"] == b"id\n"
     assert server.objects[OID] == PHOTO
+
+
+def test_patterns_reads_the_lfs_lines_of_gitattributes():
+    text = (
+        "# Photos\n"
+        "data/07_fig_setup/** filter=lfs diff=lfs merge=lfs -text\n"
+        "*.csv text eol=lf\n"
+        "\n"
+        "submissions/**/*.jpg filter=lfs diff=lfs merge=lfs -text\n"
+    )
+    assert patterns(text) == ["data/07_fig_setup/**", "submissions/**/*.jpg"]
+
+
+TOKEN_URL = "https://sso.example/realms/r/protocol/openid-connect/token"
+
+
+async def test_client_credentials_gets_a_new_token_for_each_call():
+    seen = []
+
+    def sso(request):
+        seen.append((request.content, request.headers["authorization"]))
+        return httpx2.Response(200, json={"access_token": f"jwt{len(seen)}"})
+
+    client = httpx2.AsyncClient(transport=httpx2.MockTransport(sso))
+    get = client_credentials(TOKEN_URL, "lfs:org:write", "s3cret", client=client)
+
+    assert await get() == ("git", "jwt1")
+    assert await get() == ("git", "jwt2")
+    basic = "Basic " + base64.b64encode(b"lfs:org:write:s3cret").decode()
+    assert seen == [(b"grant_type=client_credentials", basic)] * 2
+
+
+async def test_client_credentials_refused_raises():
+    def sso(request):
+        return httpx2.Response(401, json={"error": "unauthorized_client"})
+
+    client = httpx2.AsyncClient(transport=httpx2.MockTransport(sso))
+    get = client_credentials(TOKEN_URL, "id", "bad", client=client)
+    with pytest.raises(LfsError, match="401"):
+        await get()
+
+
+async def test_store_with_client_credentials_sends_the_token():
+    def sso(request):
+        return httpx2.Response(200, json={"access_token": "jwt"})
+
+    server = FakeLfs()
+    sso_client = httpx2.AsyncClient(transport=httpx2.MockTransport(sso))
+    lfs = LfsStore(
+        URL,
+        client_credentials(TOKEN_URL, "id", "secret", client=sso_client),
+        ["submissions/**/*.jpg"],
+        client=httpx2.AsyncClient(transport=httpx2.MockTransport(server)),
+    )
+    await lfs.store({"submissions/x/a.jpg": PHOTO})
+    basic = "Basic " + base64.b64encode(b"git:jwt").decode()
+    assert {a for _, _, a in server.auth} == {basic}

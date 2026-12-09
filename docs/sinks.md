@@ -80,17 +80,12 @@ commit holds only a small pointer file. Give the sink an `LfsStore`,
 and it uploads each file that matches a pattern before the commit:
 
 ```python
-from enacit4r_contrib.lfs import LfsStore
-
-
-async def credentials():
-    return "git", await lfs_token()  # a short-lived token, for each upload
-
+from enacit4r_contrib.lfs import LfsStore, client_credentials, patterns
 
 lfs = LfsStore(
     "https://enac-it-git-lfs.epfl.ch/api/EPFL-ENAC/my-data",
-    credentials,
-    ["submissions/**/*.jpg", "*.tif"],
+    client_credentials(TOKEN_URL, CLIENT_ID, CLIENT_SECRET),
+    patterns(gitattributes_text),
 )
 sink = GitHubPRSink(repo, base="main", lfs=lfs)
 ```
@@ -99,10 +94,16 @@ sink = GitHubPRSink(repo, base="main", lfs=lfs)
   `.lfsconfig`. For GitHub LFS, use
   `https://github.com/<owner>/<repo>.git/info/lfs`. Nobody has tested
   GitHub LFS with a GitHub App token yet.
-- Copy the patterns from the `filter=lfs` lines of `.gitattributes`.
-  If a pattern is missing, the file goes into git as a normal blob.
-- The store calls `credentials` for each upload. A token that expires
-  after a few minutes is correct.
+- `patterns(text)` gives the patterns of the `filter=lfs` lines of a
+  `.gitattributes` text. If a pattern is missing, the file goes into git
+  as a normal blob.
+- The store calls its credentials for each upload, so a token that
+  expires after a few minutes is correct.
+- `client_credentials(token_url, client_id, client_secret)` gets a new
+  token with the OAuth 2 client credentials grant (for example a Keycloak
+  service account) and answers the user `git` with the token as the
+  password. Any other async function that answers `(user, password)`
+  works too.
 
 ## Write a different sink
 

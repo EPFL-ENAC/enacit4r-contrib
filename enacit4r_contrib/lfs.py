@@ -12,7 +12,14 @@ from collections.abc import Awaitable, Callable, Sequence
 
 import httpx2
 
-__all__ = ["LfsError", "LfsStore", "pointer", "tracked"]
+__all__ = [
+    "LfsError",
+    "LfsStore",
+    "client_credentials",
+    "patterns",
+    "pointer",
+    "tracked",
+]
 
 MEDIA_TYPE = "application/vnd.git-lfs+json"
 MAX_UPLOADS = 4
@@ -47,6 +54,50 @@ def tracked(path: str, patterns: Sequence[str]) -> bool:
         if any(fnmatch.fnmatchcase(path, c) for c in candidates):
             return True
     return False
+
+
+def patterns(gitattributes: str) -> list[str]:
+    """The patterns of the `filter=lfs` lines of a `.gitattributes` text."""
+    out = []
+    for line in gitattributes.splitlines():
+        words = line.split()
+        if words and not words[0].startswith("#") and "filter=lfs" in words[1:]:
+            out.append(words[0])
+    return out
+
+
+def client_credentials(
+    token_url: str,
+    client_id: str,
+    client_secret: str,
+    *,
+    user: str = "git",
+    client: httpx2.AsyncClient | None = None,
+    timeout: float = 30,
+) -> Credentials:
+    """`credentials` for `LfsStore` from an OAuth 2 client credentials grant
+    (a Keycloak service account, for example). Each call gets a new access
+    token and answers (`user`, token)."""
+
+    async def get() -> tuple[str, str]:
+        c = client or httpx2.AsyncClient(timeout=timeout)
+        try:
+            r = await c.post(
+                token_url,
+                data={"grant_type": "client_credentials"},
+                auth=httpx2.BasicAuth(client_id, client_secret),
+            )
+        finally:
+            if client is None:
+                await c.aclose()
+        if r.status_code != 200:
+            raise LfsError(f"token endpoint answered {r.status_code}")
+        token = r.json().get("access_token")
+        if not token:
+            raise LfsError("token endpoint answered no access_token")
+        return user, token
+
+    return get
 
 
 class LfsStore:
