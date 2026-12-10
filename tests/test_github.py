@@ -53,6 +53,7 @@ class FakeGit:
 
     async def async_create_tree(self, owner, repo, *, base_tree, tree):
         self.tree = {"base_tree": base_tree, "tree": tree}
+        self.trees = [*getattr(self, "trees", []), self.tree]
         return ok({"sha": "new-tree"})
 
     async def async_create_commit(self, owner, repo, **kwargs):
@@ -136,12 +137,11 @@ async def test_create_branch_commit_sends_binary_as_base64_on_the_base_commit(re
     assert ("get_ref", "heads/main") in git.calls
     # GitHub takes a commit sha as base_tree and uses that commit's tree.
     assert git.tree["base_tree"] == "base-sha"
-    # Text goes as UTF-8, binary as base64: GitHub stores the same bytes.
-    assert sorted(git.blobs.values()) == sorted(
-        [(base64.b64encode(png).decode(), "base64"), ("id\n1\n", "utf-8")]
-    )
+    # Binary goes as a base64 blob, text inside the tree: GitHub stores the same bytes.
+    assert list(git.blobs.values()) == [(base64.b64encode(png).decode(), "base64")]
     entries = {e["path"]: e for e in git.tree["tree"]}
     assert set(entries) == {"img.png", "a.csv"}
+    assert entries["a.csv"]["content"] == "id\n1\n"
     assert all(e["mode"] == "100644" and e["type"] == "blob" for e in entries.values())
     assert base64.b64decode(git.blobs[entries["img.png"]["sha"]][0]) == png
     assert git.commit["tree"] == "new-tree"
@@ -151,10 +151,10 @@ async def test_create_branch_commit_sends_binary_as_base64_on_the_base_commit(re
     assert git.ref == ("refs/heads/contrib/x", "new-commit")
 
 
-async def test_at_most_8_blob_uploads_in_flight(repo):
-    files = {f"f{i}.txt": bytes([i]) for i in range(30)}
+async def test_binary_blobs_upload_one_at_a_time(repo):
+    files = {f"f{i}.bin": bytes([0xFF, i]) for i in range(30)}
     await repo.create_branch_commit("b", "main", files, "m")
-    assert repo._gh.rest.git.max_in_flight == 8
+    assert repo._gh.rest.git.max_in_flight == 1
     assert len(repo._gh.rest.git.blobs) == 30
 
 
@@ -284,9 +284,10 @@ async def test_commit_tree_uploads_every_file_without_known(repo):
     assert sha == "new-commit"
     assert git.tree["base_tree"] == "p"
     assert [e["path"] for e in git.tree["tree"]] == ["a.csv", "img.png"]
-    blobs = {e["path"]: git.blobs[e["sha"]] for e in git.tree["tree"]}
-    assert blobs["a.csv"] == ("id\n1\n", "utf-8")
-    assert blobs["img.png"] == (base64.b64encode(png).decode(), "base64")
+    # Text goes inside the tree request; only the binary file is a blob request.
+    text, binary = git.tree["tree"]
+    assert text["content"] == "id\n1\n" and "sha" not in text
+    assert git.blobs == {binary["sha"]: (base64.b64encode(png).decode(), "base64")}
     assert git.commit["parents"] == ["p"]
     assert git.commit["tree"] == "new-tree"
     assert "author" not in git.commit
@@ -300,10 +301,10 @@ async def test_commit_tree_skips_known_unchanged_and_appends_deletions(repo):
         "p", files, "m", known=known, deletions=["gone.txt"], author=("A", "a@x")
     )
     git = repo._gh.rest.git
-    assert len(git.blobs) == 1
-    assert [(e["path"], e["sha"]) for e in git.tree["tree"]] == [
-        ("new.txt", "blob0"),
-        ("gone.txt", None),
+    assert git.blobs == {}
+    assert git.tree["tree"] == [
+        {"path": "new.txt", "mode": "100644", "type": "blob", "content": "two\n"},
+        {"path": "gone.txt", "mode": "100644", "type": "blob", "sha": None},
     ]
     assert git.commit["author"] == {"name": "A", "email": "a@x"}
 
@@ -526,3 +527,15 @@ async def test_list_dir_filters_files_and_maps_404(repo):
     assert repo._gh.rest.repos.kwargs == {"ref": "dev"}
     assert await repo.list_dir("f") == []
     assert await repo.list_dir("missing") == []
+
+
+async def test_commit_tree_splits_large_text_into_chained_trees(repo, monkeypatch):
+    """300 files make no blob request, and each tree request stays under the cap."""
+    monkeypatch.setattr("enacit4r_contrib.github.MAX_TREE_BYTES", 250)
+    files = {f"f{i}.csv": b"x" * 100 for i in range(300)}
+    await repo.commit_tree("p", files, "m")
+    git = repo._gh.rest.git
+    assert git.blobs == {}
+    assert len(git.trees) == 150
+    assert [t["base_tree"] for t in git.trees[:3]] == ["p", "new-tree", "new-tree"]
+    assert sorted(e["path"] for t in git.trees for e in t["tree"]) == sorted(files)

@@ -1,6 +1,5 @@
 """`Repo` on the GitHub REST API, through githubkit (install the `github` extra)."""
 
-import asyncio
 import base64
 import logging
 from collections.abc import Sequence
@@ -21,7 +20,9 @@ from enacit4r_contrib.repo import (
 
 log = logging.getLogger(__name__)
 
-MAX_BLOB_UPLOADS = 8
+# Text of the files sent inside one tree request. GitHub limits the requests that
+# create content (about 80 per minute), so a request per file does not scale.
+MAX_TREE_BYTES = 2 * 2**20
 PAGE_SIZE = 100
 
 
@@ -141,33 +142,42 @@ class GitHubRepo:
         git = self._gh.rest.git
         known = known or {}
         paths = [p for p, data in files.items() if known.get(p) != blob_sha(data)]
-        slots = asyncio.Semaphore(MAX_BLOB_UPLOADS)
-
-        async def upload(data: bytes) -> str:
+        # A text file travels inside the tree request. Only a binary file needs a
+        # request of its own, one at a time. Requests stay under MAX_TREE_BYTES:
+        # each next tree builds on the one before.
+        batches: list[list[dict]] = [[]]
+        size = 0
+        for p in paths:
+            entry = {"path": p, "mode": "100644", "type": "blob"}
             try:
-                kwargs = {"content": data.decode(), "encoding": "utf-8"}
+                entry["content"] = files[p].decode()
+                cost = len(files[p])
             except UnicodeDecodeError:
-                kwargs = {
-                    "content": base64.b64encode(data).decode(),
-                    "encoding": "base64",
-                }
-            async with slots:
-                blob = await git.async_create_blob(self.owner, self.name, **kwargs)
-            return blob.parsed_data.sha
-
-        shas = await asyncio.gather(*(upload(files[p]) for p in paths))
-        entries = [
-            {"path": p, "mode": "100644", "type": "blob", "sha": s}
-            for p, s in zip(paths, shas, strict=True)
-        ] + [
+                blob = await git.async_create_blob(
+                    self.owner,
+                    self.name,
+                    content=base64.b64encode(files[p]).decode(),
+                    encoding="base64",
+                )
+                entry["sha"] = blob.parsed_data.sha
+                cost = 0
+            if batches[-1] and size + cost > MAX_TREE_BYTES:
+                batches.append([])
+                size = 0
+            batches[-1].append(entry)
+            size += cost
+        batches[-1] += [
             {"path": p, "mode": "100644", "type": "blob", "sha": None}
             for p in deletions
         ]
-        if not entries:
+        if not batches[-1]:
             return parent
-        tree = await git.async_create_tree(
-            self.owner, self.name, base_tree=parent, tree=entries
-        )
+        base = parent
+        for entries in batches:
+            tree = await git.async_create_tree(
+                self.owner, self.name, base_tree=base, tree=entries
+            )
+            base = tree.parsed_data.sha
         extra = {"author": {"name": author[0], "email": author[1]}} if author else {}
         commit = await git.async_create_commit(
             self.owner,
