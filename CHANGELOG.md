@@ -17,6 +17,8 @@ Changes that can break your code:
   `max_total_bytes` is 2 GiB (was 200 MiB). Give the old values to
   `contribution_router` to keep them. Raise the body limit of your
   ingress to match.
+- `max_files` is 5000 (was 500). One test can have many photos and
+  curves.
 
 New:
 

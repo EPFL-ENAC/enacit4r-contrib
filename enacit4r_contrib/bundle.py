@@ -31,6 +31,7 @@ ARCHIVE_ERRORS = (
 CHUNK = 2**20
 MAX_FILE_BYTES = 2**30  # 1 GiB: one file, or one archive before extraction
 MAX_TOTAL_BYTES = 2 * 2**30  # 2 GiB: all files, after extraction
+MAX_FILES = 5000  # files of one upload, after extraction
 
 
 class BundleError(Exception):
@@ -74,7 +75,7 @@ def read_upload(
     *,
     allow: list[str],
     skip: list[str] = (),
-    max_files: int = 500,
+    max_files: int = MAX_FILES,
     max_file_bytes: int = MAX_FILE_BYTES,
     max_total_bytes: int = MAX_TOTAL_BYTES,
     ignore_case: bool = False,

@@ -84,7 +84,7 @@ The intake also has size limits. Give other values to
 
 | Limit             | Default | Applies to                                              |
 | ----------------- | ------- | ------------------------------------------------------- |
-| `max_files`       | 500     | The files of one upload, after archive expansion        |
+| `max_files`       | 5000    | The files of one upload, after archive expansion        |
 | `max_file_bytes`  | 1 GiB   | One uploaded file or archive, and one file of an archive |
 | `max_total_bytes` | 2 GiB   | All the uploaded files, and all the files after expansion |
 

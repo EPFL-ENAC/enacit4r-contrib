@@ -25,6 +25,7 @@ from starlette.datastructures import UploadFile
 
 from enacit4r_contrib.bundle import (
     MAX_FILE_BYTES,
+    MAX_FILES,
     MAX_TOTAL_BYTES,
     BundleError,
     read_upload,
@@ -59,7 +60,7 @@ def contribution_router(
     skip: list[str] = (),
     rate_limit: tuple[int, int] = (10, 3600),
     client_key: Callable[[Request], str] = default_client_key,
-    max_files: int = 500,
+    max_files: int = MAX_FILES,
     max_file_bytes: int = MAX_FILE_BYTES,
     max_total_bytes: int = MAX_TOTAL_BYTES,
     contributor: type[BaseModel] = Contributor,

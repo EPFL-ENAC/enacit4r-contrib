@@ -360,3 +360,12 @@ async def test_the_total_limit_is_configurable(tmp_path):
 
 def test_default_limits_take_a_large_archive():
     assert MAX_FILE_BYTES == 2**30 and MAX_TOTAL_BYTES == 2 * 2**30
+
+
+async def test_default_file_limit_is_5000(tmp_path):
+    # More than the 1000 parts that Starlette accepts by default.
+    client, _ = _disk(tmp_path)
+    r = await client.post("/validate", files=files(*(f"{i}.csv" for i in range(5000))))
+    assert r.status_code == 200, r.text
+    r = await client.post("/validate", files=files(*(f"{i}.csv" for i in range(5001))))
+    assert r.status_code == 400 and "Too many files" in r.json()["detail"]
