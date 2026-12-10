@@ -8,8 +8,18 @@ apply before your validator runs.
 ## The contract
 
 A `Validator` is an async function. It takes a `Bundle` and returns a
-list of `Issue`. A `Bundle` is a `dict[str, bytes]`: the relative path
-of each file, and its content.
+list of `Issue`. A `Bundle` is a read-only mapping: the relative path
+of each file, and its content (`bytes`).
+
+The router gives a `FileBundle`. Its files stay on disk, and
+`bundle[path]` reads one file. Read one file at a time:
+
+- Loop over the paths (`for path in sorted(bundle)`) and read only the
+  files that you check.
+- Do not use `sorted(bundle.items())`, `dict(bundle)` or
+  `{**bundle}`. They read every file into memory at the same time.
+- Do not change the bundle. A `FileBundle` has no `|`, `copy()` or
+  item assignment.
 
 ```python
 from enacit4r_contrib import Bundle, Issue
@@ -91,10 +101,11 @@ async def validate(bundle: Bundle) -> list[Issue]:
     if DATABASE_CSV not in bundle:
         return [Issue(f"{DATABASE_CSV} is missing", file=DATABASE_CSV)]
     issues: list[Issue] = []
-    for path, data in sorted(bundle.items()):
+    for path in sorted(bundle):
         if not path.startswith("02_fd_curve/"):
             continue
-        rows = list(csv.reader(io.StringIO(data.decode("utf-8-sig", "replace"))))
+        text = bundle[path].decode("utf-8-sig", "replace")
+        rows = list(csv.reader(io.StringIO(text)))
         if not rows or rows[0] != CURVE_HEADER:
             issues.append(Issue("wrong header", file=path, row=1))
         elif len(rows) < 3:

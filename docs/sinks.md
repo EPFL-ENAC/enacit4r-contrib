@@ -97,8 +97,12 @@ sink = GitHubPRSink(repo, base="main", lfs=lfs)
 - `patterns(text)` gives the patterns of the `filter=lfs` lines of a
   `.gitattributes` text. If a pattern is missing, the file goes into git
   as a normal blob.
-- The store calls its credentials for each upload, so a token that
-  expires after a few minutes is correct.
+- The store calls its credentials for each batch request (at most 20
+  objects), so a token that expires after a few minutes is correct.
+- `store(files)` takes the content of each file, or a `Path` to a local
+  file. It reads a local file in chunks to hash it and to upload it, so
+  the file never sits in memory. The sink gives it the local files of a
+  `FileBundle`.
 - `client_credentials(token_url, client_id, client_secret)` gets a new
   token with the OAuth 2 client credentials grant (for example a Keycloak
   service account) and answers the user `git` with the token as the

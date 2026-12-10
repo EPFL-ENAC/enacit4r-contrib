@@ -9,7 +9,7 @@ from urllib.parse import parse_qsl
 import httpx2
 import pytest
 
-from enacit4r_contrib import Contributor, Report
+from enacit4r_contrib import Contributor, FileBundle, Report
 from enacit4r_contrib.lfs import (
     LfsError,
     LfsStore,
@@ -33,6 +33,8 @@ class FakeLfs:
         self.objects = {o: b"" for o in have}
         self.error = error
         self.auth = []
+        self.batches = []
+        self.puts = []
 
     def __call__(self, request: httpx2.Request) -> httpx2.Response:
         self.auth.append(
@@ -41,6 +43,7 @@ class FakeLfs:
         if request.url.path.endswith("/objects/batch"):
             body = json.loads(request.content)
             assert body["operation"] == "upload"
+            self.batches.append([o["oid"] for o in body["objects"]])
             out = []
             for o in body["objects"]:
                 if self.error:
@@ -60,7 +63,12 @@ class FakeLfs:
                     )
             return httpx2.Response(200, json={"objects": out})
         if request.method == "PUT":
-            self.objects[request.url.path.rsplit("/", 1)[-1]] = request.content
+            oid = request.url.path.rsplit("/", 1)[-1]
+            self.puts.append(request.headers)
+            assert hashlib.sha256(request.content).hexdigest() == oid
+            assert int(request.headers["content-length"]) == len(request.content)
+            assert "transfer-encoding" not in request.headers
+            self.objects[oid] = request.content
             return httpx2.Response(200)
         if request.url.path.endswith("/verify"):
             ok = json.loads(request.content)["oid"] in self.objects
@@ -242,3 +250,93 @@ async def test_store_with_client_credentials_sends_the_token():
     await lfs.store({"submissions/x/a.jpg": PHOTO})
     basic = "Basic " + base64.b64encode(b"git:jwt").decode()
     assert {a for _, _, a in server.auth} == {basic}
+
+
+def _on_disk(tmp_path, data: bytes, name="photo"):
+    path = tmp_path / name
+    path.write_bytes(data)
+    return path
+
+
+async def test_a_file_on_disk_is_hashed_and_uploaded_in_chunks(tmp_path, monkeypatch):
+    monkeypatch.setattr("enacit4r_contrib.lfs.CHUNK", 1000)
+    data = bytes(range(256)) * 100  # 25.6 kB: 26 chunks
+    server = FakeLfs()
+
+    out = await store(server).store(
+        {"submissions/x/a.jpg": _on_disk(tmp_path, data), "submissions/x/b.csv": b"1"}
+    )
+
+    assert out == {"submissions/x/a.jpg": pointer(data), "submissions/x/b.csv": b"1"}
+    oid = hashlib.sha256(data).hexdigest()
+    assert server.objects[oid] == data
+    assert server.puts[0]["content-length"] == str(len(data))
+
+
+async def test_an_untracked_file_on_disk_is_read_for_the_commit(tmp_path):
+    out = await store(FakeLfs()).store({"x/data.csv": _on_disk(tmp_path, b"id\n")})
+    assert out == {"x/data.csv": b"id\n"}
+
+
+async def test_a_file_on_disk_the_server_has_is_not_uploaded_again(tmp_path):
+    server = FakeLfs(have=[OID])
+    out = await store(server).store({"submissions/x/a.jpg": _on_disk(tmp_path, PHOTO)})
+    assert out == {"submissions/x/a.jpg": pointer(PHOTO)}
+    assert [m for m, _, _ in server.auth] == ["POST"]
+
+
+async def test_a_streamed_upload_to_another_host_gets_no_credentials(tmp_path):
+    seen = []
+
+    def server(request):
+        seen.append((request.url.host, request.headers.get("authorization")))
+        if request.method == "POST":
+            href = "https://bucket.example/obj?signature=x"
+            obj = {
+                "oid": OID,
+                "size": len(PHOTO),
+                "actions": {"upload": {"href": href}},
+            }
+            return httpx2.Response(200, json={"objects": [obj]})
+        assert request.content == PHOTO
+        assert request.headers["content-length"] == str(len(PHOTO))
+        return httpx2.Response(200)
+
+    await store(server).store({"submissions/x/a.jpg": _on_disk(tmp_path, PHOTO)})
+    basic = "Basic " + base64.b64encode(b"git:token").decode()
+    assert seen == [("lfs.example", basic), ("bucket.example", None)]
+
+
+async def test_objects_go_in_groups_with_fresh_credentials(tmp_path):
+    calls = []
+
+    async def credentials():
+        calls.append(1)
+        return "git", f"token{len(calls)}"
+
+    server = FakeLfs()
+    client = httpx2.AsyncClient(transport=httpx2.MockTransport(server))
+    lfs = LfsStore(URL, credentials, ["*.jpg"], client=client)
+    files = {f"p{i}.jpg": _on_disk(tmp_path, b"%d" % i, f"p{i}") for i in range(25)}
+
+    await lfs.store(files)
+
+    assert [len(b) for b in server.batches] == [20, 5]
+    assert len(calls) == 2 and len(server.objects) == 25
+
+
+async def test_the_sink_streams_a_file_bundle(tmp_path):
+    server = FakeLfs()
+    repo = FakeRepo()
+    sink = GitHubPRSink(repo, base="main", lfs=store(server))
+    bundle = FileBundle(tmp_path)
+    bundle.add("photo.jpg", PHOTO)
+    bundle.add("data.csv", b"id\n")
+    ada = Contributor(name="Ada", email="ada@example.org", institution="EPFL")
+
+    receipt = await sink.submit(bundle, ada, Report([]))
+
+    files = repo.commits[0]["files"]
+    assert files[f"submissions/{receipt.id}/photo.jpg"] == pointer(PHOTO)
+    assert files[f"submissions/{receipt.id}/data.csv"] == b"id\n"
+    assert server.objects[OID] == PHOTO

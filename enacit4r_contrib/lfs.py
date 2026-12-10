@@ -8,7 +8,8 @@ https://github.com/git-lfs/git-lfs/tree/main/docs
 import asyncio
 import fnmatch
 import hashlib
-from collections.abc import Awaitable, Callable, Sequence
+from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
+from pathlib import Path
 
 import httpx2
 
@@ -23,8 +24,12 @@ __all__ = [
 
 MEDIA_TYPE = "application/vnd.git-lfs+json"
 MAX_UPLOADS = 4
+BATCH = 20  # objects per batch request: fresh credentials and URLs for each group
+CHUNK = 2**20
 
 Credentials = Callable[[], Awaitable[tuple[str, str]]]
+Source = bytes | Path
+"""A file's content, or the local file that holds it."""
 
 
 class LfsError(Exception):
@@ -33,9 +38,31 @@ class LfsError(Exception):
 
 def pointer(data: bytes) -> bytes:
     """The pointer file that git commits in place of `data`."""
-    oid = hashlib.sha256(data).hexdigest()
+    return _pointer(hashlib.sha256(data).hexdigest(), len(data))
+
+
+def _pointer(oid: str, size: int) -> bytes:
     spec = "https://git-lfs.github.com/spec/v1"
-    return f"version {spec}\noid sha256:{oid}\nsize {len(data)}\n".encode()
+    return f"version {spec}\noid sha256:{oid}\nsize {size}\n".encode()
+
+
+def _digest(source: Source) -> tuple[str, int]:
+    """(SHA256, size) of `source`; a file is read in chunks."""
+    if isinstance(source, bytes):
+        return hashlib.sha256(source).hexdigest(), len(source)
+    with open(source, "rb") as f:
+        oid = hashlib.file_digest(f, "sha256").hexdigest()
+        return oid, f.tell()
+
+
+def _read(source: Source) -> bytes:
+    return source if isinstance(source, bytes) else source.read_bytes()
+
+
+async def _chunks(path: Path) -> AsyncIterator[bytes]:
+    with open(path, "rb") as f:
+        while chunk := await asyncio.to_thread(f.read, CHUNK):
+            yield chunk
 
 
 def tracked(path: str, patterns: Sequence[str]) -> bool:
@@ -130,67 +157,80 @@ class LfsStore:
         self._client = client
         self.timeout = timeout
 
-    async def store(self, files: dict[str, bytes]) -> dict[str, bytes]:
-        """`files` with each tracked file uploaded and replaced by its pointer."""
-        objects = {
-            hashlib.sha256(data).hexdigest(): data
-            for path, data in files.items()
-            if tracked(path, self.patterns)
-        }
-        if objects:
-            await self.upload(list(objects.values()))
-        return {
-            path: pointer(data) if tracked(path, self.patterns) else data
-            for path, data in files.items()
-        }
+    async def store(self, files: Mapping[str, Source]) -> dict[str, bytes]:
+        """`files` with each tracked file uploaded and replaced by its pointer.
+
+        A value is the content, or a `Path` to the local file: such a file is
+        hashed and uploaded in chunks, never held in memory. The other files
+        are read."""
+        out: dict[str, bytes] = {}
+        objects: dict[str, tuple[Source, int]] = {}
+        for path, source in files.items():
+            if not tracked(path, self.patterns):
+                out[path] = _read(source)
+                continue
+            oid, size = await asyncio.to_thread(_digest, source)
+            objects[oid] = (source, size)
+            out[path] = _pointer(oid, size)
+        await self._upload(objects)
+        return out
 
     async def upload(self, blobs: Sequence[bytes]) -> None:
-        by_oid = {hashlib.sha256(b).hexdigest(): b for b in blobs}
-        user, password = await self.credentials()
-        auth = httpx2.BasicAuth(user, password)
+        await self._upload({hashlib.sha256(b).hexdigest(): (b, len(b)) for b in blobs})
+
+    async def _upload(self, objects: dict[str, tuple[Source, int]]) -> None:
+        oids = list(objects)
         client = self._client or httpx2.AsyncClient(timeout=self.timeout)
         try:
-            answer = await client.post(
-                f"{self.url}/objects/batch",
-                auth=auth,
-                headers={"Accept": MEDIA_TYPE, "Content-Type": MEDIA_TYPE},
-                json={
-                    "operation": "upload",
-                    "transfers": ["basic"],
-                    "objects": [{"oid": o, "size": len(b)} for o, b in by_oid.items()],
-                    "hash_algo": "sha256",
-                },
-            )
-            if answer.status_code != 200:
-                raise LfsError(
-                    f"LFS batch answered {answer.status_code}: {_message(answer)}"
-                )
-            limit = asyncio.Semaphore(MAX_UPLOADS)
-
-            async def one(obj: dict) -> None:
-                oid = obj.get("oid")
-                if oid not in by_oid:
-                    raise LfsError(f"LFS batch answered an unknown object {oid!r}")
-                if "error" in obj:
-                    e = obj["error"]
-                    raise LfsError(
-                        f"LFS refused {oid}: {e.get('code')} {e.get('message')}"
-                    )
-                actions = obj.get("actions") or {}
-                if "upload" not in actions:
-                    return  # The server has it already.
-                async with limit:
-                    await self._put(
-                        client, self._auth(actions["upload"], auth), by_oid[oid]
-                    )
-                    if "verify" in actions:
-                        verify = self._auth(actions["verify"], auth)
-                        await self._verify(client, verify, oid, len(by_oid[oid]))
-
-            await asyncio.gather(*(one(o) for o in answer.json().get("objects", [])))
+            for i in range(0, len(oids), BATCH):
+                group = {o: objects[o] for o in oids[i : i + BATCH]}
+                await self._batch(client, group)
         finally:
             if self._client is None:
                 await client.aclose()
+
+    async def _batch(
+        self, client: httpx2.AsyncClient, objects: dict[str, tuple[Source, int]]
+    ) -> None:
+        user, password = await self.credentials()
+        auth = httpx2.BasicAuth(user, password)
+        answer = await client.post(
+            f"{self.url}/objects/batch",
+            auth=auth,
+            headers={"Accept": MEDIA_TYPE, "Content-Type": MEDIA_TYPE},
+            json={
+                "operation": "upload",
+                "transfers": ["basic"],
+                "objects": [{"oid": o, "size": n} for o, (_, n) in objects.items()],
+                "hash_algo": "sha256",
+            },
+        )
+        if answer.status_code != 200:
+            raise LfsError(
+                f"LFS batch answered {answer.status_code}: {_message(answer)}"
+            )
+        limit = asyncio.Semaphore(MAX_UPLOADS)
+
+        async def one(obj: dict) -> None:
+            oid = obj.get("oid")
+            if oid not in objects:
+                raise LfsError(f"LFS batch answered an unknown object {oid!r}")
+            if "error" in obj:
+                e = obj["error"]
+                raise LfsError(f"LFS refused {oid}: {e.get('code')} {e.get('message')}")
+            actions = obj.get("actions") or {}
+            if "upload" not in actions:
+                return  # The server has it already.
+            source, size = objects[oid]
+            async with limit:
+                await self._put(
+                    client, self._auth(actions["upload"], auth), source, size
+                )
+                if "verify" in actions:
+                    verify = self._auth(actions["verify"], auth)
+                    await self._verify(client, verify, oid, size)
+
+        await asyncio.gather(*(one(o) for o in answer.json().get("objects", [])))
 
     def _auth(self, action: dict, auth: httpx2.BasicAuth) -> dict:
         """`action` with our credentials if it carries none and points to the LFS
@@ -202,13 +242,19 @@ class LfsStore:
         return {**action, "auth": auth}
 
     @staticmethod
-    async def _put(client: httpx2.AsyncClient, action: dict, data: bytes) -> None:
+    async def _put(
+        client: httpx2.AsyncClient, action: dict, source: Source, size: int
+    ) -> None:
+        # An explicit Content-Length: a streamed body would go chunked otherwise,
+        # and storage servers (S3 presigned URLs) refuse chunked uploads.
         headers = {
             "Content-Type": "application/octet-stream",
+            "Content-Length": str(size),
             **action.get("header", {}),
         }
+        content = source if isinstance(source, bytes) else _chunks(source)
         r = await client.put(
-            action["href"], content=data, headers=headers, auth=action.get("auth")
+            action["href"], content=content, headers=headers, auth=action.get("auth")
         )
         if r.status_code not in (200, 201):
             raise LfsError(f"LFS upload answered {r.status_code}: {_message(r)}")

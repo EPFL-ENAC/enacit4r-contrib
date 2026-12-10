@@ -1,6 +1,6 @@
 """The core: check a bundle, then hand a valid one to a sink."""
 
-from collections.abc import Awaitable, Callable, Sequence
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Protocol
 
@@ -8,8 +8,9 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from enacit4r_contrib.issues import Issue, Report
 
-Bundle = dict[str, bytes]
-"""The submitted files: relative POSIX path -> content."""
+Bundle = Mapping[str, bytes]
+"""The submitted files: relative POSIX path -> content. A dict, or a
+`bundle.FileBundle` that reads each file from disk when asked."""
 
 _ONE_LINE = r"^[^\r\n]+$"
 

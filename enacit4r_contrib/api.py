@@ -5,10 +5,15 @@
 Both endpoints take multipart/form-data. Each upload part is field `files`; its
 filename carries the relative path ("masonry_walls/02_fd_curve/fd_curve_X.csv").
 `allow` globs match after read_upload strips a top folder shared by all files.
+
+The files of a request go to a temporary folder on disk (in `tmpdir`, default
+the TMPDIR of the system) and the request removes it when it ends.
 """
 
+import asyncio
 import json
 import logging
+import tempfile
 import time
 from collections import defaultdict, deque
 from collections.abc import Awaitable, Callable
@@ -18,13 +23,16 @@ from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ValidationError
 from starlette.datastructures import UploadFile
 
-from enacit4r_contrib.bundle import BundleError, read_upload
+from enacit4r_contrib.bundle import (
+    MAX_FILE_BYTES,
+    MAX_TOTAL_BYTES,
+    BundleError,
+    read_upload,
+)
 from enacit4r_contrib.issues import Report
 from enacit4r_contrib.pipeline import Contributor, Pipeline, QueueFull
 
 log = logging.getLogger(__name__)
-
-CHUNK = 2**20
 
 
 def default_client_key(request: Request) -> str:
@@ -52,13 +60,14 @@ def contribution_router(
     rate_limit: tuple[int, int] = (10, 3600),
     client_key: Callable[[Request], str] = default_client_key,
     max_files: int = 500,
-    max_file_bytes: int = 50 * 2**20,
-    max_total_bytes: int = 200 * 2**20,
+    max_file_bytes: int = MAX_FILE_BYTES,
+    max_total_bytes: int = MAX_TOTAL_BYTES,
     contributor: type[BaseModel] = Contributor,
     public_state: Callable[[str], Awaitable[str | None]] | None = None,
     ignore_case: bool = False,
     unexpected: str = "Unexpected file: not part of the template",
     identity: Callable | None = None,
+    tmpdir: str | None = None,
 ) -> APIRouter:
     """POST /validate checks an upload; POST /contributions submits it.
 
@@ -70,6 +79,8 @@ def contribution_router(
     identity: a FastAPI dependency that returns the verified fields of a
     signed-in contributor (for example "name" and "email"), or None. Its
     values replace the same fields of the form.
+    tmpdir: where each request writes its files, then removes them. The default
+    is the TMPDIR of the system, where Starlette also spools the upload.
     """
     router = APIRouter()
     max_attempts, window = rate_limit
@@ -78,30 +89,27 @@ def contribution_router(
     # Keys are never dropped, so memory grows with distinct clients.
     attempts: dict[str, deque[float]] = defaultdict(deque)
 
-    async def read_files(form) -> tuple[dict, list]:
-        """Read every `files` part in chunks, refusing past the byte caps."""
-        items: list[tuple[str, bytes]] = []
+    async def read_files(form, dir: str) -> tuple:
+        """Write every `files` part to `dir`, archives expanded, refusing past
+        the caps. Starlette spooled each part to a temporary file before."""
+        items = []
         total = 0
         for part in form.getlist("files"):
             if not isinstance(part, UploadFile):
                 raise BundleError("Field 'files' must hold file uploads")
             name = part.filename or ""
-            chunks: list[bytes] = []
-            size = 0
-            # Starlette spools each part to a temp file before this loop reads
-            # it: cap the request body at the ingress to bound disk use too.
-            while chunk := await part.read(CHUNK):
-                size += len(chunk)
-                total += len(chunk)
-                if size > max_file_bytes:
-                    raise BundleError(
-                        f"File too large: {name} (max {max_file_bytes} bytes)"
-                    )
-                if total > max_total_bytes:
-                    raise BundleError(f"Upload too large (max {max_total_bytes} bytes)")
-                chunks.append(chunk)
-            items.append((name, b"".join(chunks)))
-        return read_upload(
+            size = part.size or 0
+            total += size
+            if size > max_file_bytes:
+                raise BundleError(
+                    f"File too large: {name} (max {max_file_bytes} bytes)"
+                )
+            if total > max_total_bytes:
+                raise BundleError(f"Upload too large (max {max_total_bytes} bytes)")
+            await part.seek(0)
+            items.append((name, part.file))
+        return await asyncio.to_thread(
+            read_upload,
             items,
             allow=allow,
             skip=skip,
@@ -110,6 +118,7 @@ def contribution_router(
             max_total_bytes=max_total_bytes,
             ignore_case=ignore_case,
             unexpected=unexpected,
+            dir=dir,
         )
 
     def read_contributor(form, verified: dict | None) -> BaseModel:
@@ -148,9 +157,13 @@ def contribution_router(
 
     @router.post("/validate")
     async def validate(request: Request):
+        with tempfile.TemporaryDirectory(dir=tmpdir, prefix="contrib-") as dir:
+            return await check(request, dir)
+
+    async def check(request: Request, dir: str):
         async with request.form(max_files=max_files) as form:
             try:
-                bundle, issues = await read_files(form)
+                bundle, issues = await read_files(form, dir)
             except BundleError as e:
                 return _detail(400, str(e))
         if bundle:
@@ -174,7 +187,10 @@ def contribution_router(
             seen.popleft()
         if len(seen) >= max_attempts:
             return _detail(429, "Too many contributions from you. Try again later.")
+        with tempfile.TemporaryDirectory(dir=tmpdir, prefix="contrib-") as dir:
+            return await submit(request, verified, seen, now, dir)
 
+    async def submit(request: Request, verified, seen, now, dir: str):
         async with request.form(max_files=max_files) as form:
             try:
                 person = read_contributor(form, verified)
@@ -183,7 +199,7 @@ def contribution_router(
             except ValueError as e:  # json.JSONDecodeError is a ValueError
                 return _detail(422, str(e))
             try:
-                bundle, issues = await read_files(form)
+                bundle, issues = await read_files(form, dir)
             except BundleError as e:
                 return _detail(400, str(e))
 
