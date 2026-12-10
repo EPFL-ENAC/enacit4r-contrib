@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.8.1
+
+- `GitHubRepo.commit_tree` sends each text file inside the tree request, in
+  requests of 2 MiB at most. Before, each file was one request, and GitHub
+  refused a submission of more than about 80 files for 60 seconds
+  (`SecondaryRateLimitExceeded`). A submission of 293 text files now needs 1
+  tree request, not 293 blob requests. A binary file is still one blob
+  request; these now go one at a time.
+
 ## 0.8.0
 
 The intake keeps the files on disk. The memory of a request no longer
