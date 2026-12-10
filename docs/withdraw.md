@@ -71,7 +71,7 @@ jobs:
         with:
           fetch-depth: 0
       - uses: astral-sh/setup-uv@v6
-      - uses: EPFL-ENAC/enacit4r-contrib/withdraw@0.7.0
+      - uses: EPFL-ENAC/enacit4r-contrib/withdraw@0.8.0
         with:
           target: ${{ inputs.target }}
           reason: ${{ inputs.reason }}

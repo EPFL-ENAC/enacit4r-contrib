@@ -1,6 +1,7 @@
 """Data contribution pipeline: intake, validation, submission."""
 
 from enacit4r_contrib.api import contribution_router
+from enacit4r_contrib.bundle import FileBundle
 from enacit4r_contrib.contributions import open_contributions
 from enacit4r_contrib.issues import Issue, Report
 from enacit4r_contrib.pipeline import (
@@ -25,6 +26,7 @@ __all__ = [
     "Bundle",
     "Contributor",
     "DuplicateIds",
+    "FileBundle",
     "Issue",
     "Pipeline",
     "QueueFull",

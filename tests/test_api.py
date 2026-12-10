@@ -1,10 +1,13 @@
+import io
 import json
+import zipfile
 
 import httpx
 import pytest
 from fastapi import FastAPI
 
 from enacit4r_contrib import Issue, Pipeline, contribution_router
+from enacit4r_contrib.bundle import MAX_FILE_BYTES, MAX_TOTAL_BYTES
 from enacit4r_contrib.sinks import GitHubPRSink
 from enacit4r_contrib.testing import FakeRepo
 
@@ -276,3 +279,93 @@ async def test_blank_identity_value_keeps_form_value():
     r = await client.post("/contributions", data=PERSON, files=files("good.csv"))
     assert r.status_code == 201, r.text
     assert repo.pulls[0]["title"] == "Data contribution: Ada (EPFL)"
+
+
+# Files on disk: each request writes to its own folder in `tmpdir`, then removes it.
+
+
+def _disk(tmp_path, repo=None, check=validate, **kw):
+    repo = repo or FakeRepo()
+    pipeline = Pipeline(check, GitHubPRSink(repo, base="main"))
+    app = FastAPI()
+    app.include_router(
+        contribution_router(pipeline, allow=["*.csv"], tmpdir=str(tmp_path), **kw)
+    )
+    client = httpx.AsyncClient(transport=httpx.ASGITransport(app), base_url="http://t")
+    return client, repo
+
+
+async def test_the_validator_reads_files_from_disk_then_they_are_removed(tmp_path):
+    seen = {}
+
+    async def check(bundle):
+        seen["bundle"] = type(bundle).__name__
+        seen["on disk"] = [f.name for f in tmp_path.iterdir()]
+        return await validate(bundle)
+
+    client, repo = _disk(tmp_path, check=check)
+    r = await client.post("/validate", files=files("good.csv"))
+    assert r.status_code == 200
+    assert seen["bundle"] == "FileBundle" and len(seen["on disk"]) == 1
+    assert list(tmp_path.iterdir()) == []
+    r = await client.post("/contributions", data=PERSON, files=files("good.csv"))
+    assert r.status_code == 201
+    assert repo.commits[0]["files"][f"submissions/{r.json()['id']}/good.csv"] == (
+        b"a,b\n1,2\n"
+    )
+    assert list(tmp_path.iterdir()) == []
+
+
+async def test_a_zip_upload_goes_through_the_disk(tmp_path):
+    zipped = io.BytesIO()
+    with zipfile.ZipFile(zipped, "w") as zf:
+        zf.writestr("up/good.csv", b"a,b\n1,2\n")
+        zf.writestr("up/warn.csv", b"a,b\n1,2\n")
+    upload = [("files", ("up.zip", zipped.getvalue(), "application/zip"))]
+    client, repo = _disk(tmp_path)
+    r = await client.post("/contributions", data=PERSON, files=upload)
+    assert r.status_code == 201, r.text
+    assert len(repo.commits[0]["files"]) == 2
+    assert list(tmp_path.iterdir()) == []
+
+
+@pytest.mark.parametrize(
+    "case",
+    ["sink fails", "validator fails", "too large", "invalid", "bad contributor"],
+)
+async def test_the_files_are_removed_when_a_request_fails(tmp_path, case):
+    async def broken(bundle):
+        raise RuntimeError("down")
+
+    repo = FakeRepo(fail_on="open_pull") if case == "sink fails" else None
+    check = broken if case == "validator fails" else validate
+    kw = {"max_total_bytes": 10} if case == "too large" else {}
+    client, _ = _disk(tmp_path, repo, check=check, **kw)
+    names = {"invalid": ("good.csv", "bad.csv"), "too large": ("a.csv", "b.csv")}
+    names = names.get(case, ("good.csv",))
+    person = {**PERSON, "email": "nope"} if case == "bad contributor" else PERSON
+    r = await client.post("/contributions", data=person, files=files(*names))
+    assert r.status_code >= 400
+    r = await client.post("/validate", files=files(*names))
+    assert list(tmp_path.iterdir()) == []
+
+
+async def test_the_total_limit_is_configurable(tmp_path):
+    client, _ = _disk(tmp_path, max_total_bytes=10)
+    r = await client.post("/validate", files=files("a.csv", "b.csv"))
+    assert r.status_code == 400 and "Upload too large" in r.json()["detail"]
+    client, _ = _disk(tmp_path, max_total_bytes=16)
+    assert (await client.post("/validate", files=files("a.csv", "b.csv"))).is_success
+
+
+def test_default_limits_take_a_large_archive():
+    assert MAX_FILE_BYTES == 2**30 and MAX_TOTAL_BYTES == 2 * 2**30
+
+
+async def test_default_file_limit_is_5000(tmp_path):
+    # More than the 1000 parts that Starlette accepts by default.
+    client, _ = _disk(tmp_path)
+    r = await client.post("/validate", files=files(*(f"{i}.csv" for i in range(5000))))
+    assert r.status_code == 200, r.text
+    r = await client.post("/validate", files=files(*(f"{i}.csv" for i in range(5001))))
+    assert r.status_code == 400 and "Too many files" in r.json()["detail"]

@@ -5,10 +5,13 @@ Threat model: the upload is untrusted, and its paths become paths in a git commi
 
 import fnmatch
 import io
+import stat
 import tarfile
+import tempfile
 import zipfile
 import zlib
-from collections.abc import Iterator
+from collections.abc import Iterator, Mapping
+from pathlib import Path
 from typing import IO
 
 from enacit4r_contrib.issues import Issue
@@ -25,22 +28,68 @@ ARCHIVE_ERRORS = (
 )
 
 
+CHUNK = 2**20
+MAX_FILE_BYTES = 2**30  # 1 GiB: one file, or one archive before extraction
+MAX_TOTAL_BYTES = 2 * 2**30  # 2 GiB: all files, after extraction
+MAX_FILES = 5000  # files of one upload, after extraction
+
+
 class BundleError(Exception):
     """The whole upload is refused; str(e) is shown to the user."""
 
 
+class FileBundle(Mapping[str, bytes]):
+    """A bundle whose files stay on disk, in `dir`. `bundle[path]` reads one
+    file. To keep memory low, read one file at a time: `dict(bundle)` or
+    `sorted(bundle.items())` read them all."""
+
+    def __init__(self, dir: str | Path, files: Mapping[str, Path] = ()):
+        self.dir = Path(dir)
+        self.files: dict[str, Path] = dict(files)
+
+    def __getitem__(self, path: str) -> bytes:
+        return self.files[path].read_bytes()
+
+    def __contains__(self, path: object) -> bool:
+        return path in self.files
+
+    def __iter__(self) -> Iterator[str]:
+        return iter(self.files)
+
+    def __len__(self) -> int:
+        return len(self.files)
+
+    def path(self, path: str) -> Path:
+        """The local file that holds `path`."""
+        return self.files[path]
+
+    def add(self, path: str, data: bytes) -> None:
+        """Write `data` to a new file in `dir` and add it as `path`."""
+        with tempfile.NamedTemporaryFile(dir=self.dir, delete=False) as f:
+            f.write(data)
+        self.files[path] = Path(f.name)
+
+
 def read_upload(
-    items: list[tuple[str, bytes]],
+    items: list[tuple[str, bytes | IO[bytes]]],
     *,
     allow: list[str],
     skip: list[str] = (),
-    max_files: int = 500,
-    max_file_bytes: int = 50 * 2**20,
-    max_total_bytes: int = 200 * 2**20,
+    max_files: int = MAX_FILES,
+    max_file_bytes: int = MAX_FILE_BYTES,
+    max_total_bytes: int = MAX_TOTAL_BYTES,
     ignore_case: bool = False,
     unexpected: str = "Unexpected file: not part of the template",
+    dir: str | Path | None = None,
 ) -> tuple[Bundle, list[Issue]]:
-    """ignore_case=True: `allow` and `skip` globs match in any case (`*.ply`
+    """Each item is (name, bytes or a binary file). An archive is read from its
+    file, one entry at a time.
+
+    dir=None: the bundle is a dict in memory. Else each file is written to a new
+    file in `dir` and the bundle is a `FileBundle`: memory stays low whatever
+    the upload size. The caller removes `dir`.
+
+    ignore_case=True: `allow` and `skip` globs match in any case (`*.ply`
     matches `X.PLY`). The bundle keeps the original case of each path."""
 
     def matches(path: str, globs) -> bool:
@@ -48,7 +97,7 @@ def read_upload(
             path, globs = path.lower(), [g.lower() for g in globs]
         return any(fnmatch.fnmatchcase(path, glob) for glob in globs)
 
-    files: list[tuple[str, bytes]] = []
+    files: list[tuple[str, bytes | Path]] = []
     total = 0
     for source, name, stream in _entries(items):
         path = _safe_path(name)
@@ -61,18 +110,25 @@ def read_upload(
         # reading it all, whatever size the archive declares.
         limit = min(max_file_bytes, max_total_bytes - total) + 1
         try:
-            data = stream.read(limit)
+            if dir is None:
+                data = stream.read(limit)
+                size = len(data)
+            else:
+                # An opaque name: two paths that differ only in case stay two files.
+                with tempfile.NamedTemporaryFile(dir=dir, delete=False) as out:
+                    size = _copy(stream, out, limit)
+                data = Path(out.name)
         except ARCHIVE_ERRORS:
             raise BundleError(f"Could not read archive {source}") from None
-        if len(data) > max_file_bytes:
+        if size > max_file_bytes:
             raise BundleError(f"File too large: {path} (max {max_file_bytes} bytes)")
-        total += len(data)
+        total += size
         if total > max_total_bytes:
             raise BundleError(f"Upload too large (max {max_total_bytes} bytes)")
         files.append((path, data))
 
     files = _strip_top_folder(files)
-    bundle: Bundle = {}
+    bundle: dict[str, bytes | Path] = {}
     issues: list[Issue] = []
     seen: set[str] = set()
     for path, data in files:
@@ -93,21 +149,34 @@ def read_upload(
         seen.add(path)
     if not bundle:
         issues.append(Issue("No files to submit"))
+    if dir is not None:
+        return FileBundle(dir, bundle), issues
     return bundle, issues
 
 
+def _copy(src: IO[bytes], dst: IO[bytes], limit: int) -> int:
+    """Copy at most `limit` bytes in chunks; return the count."""
+    n = 0
+    while n < limit and (chunk := src.read(min(CHUNK, limit - n))):
+        dst.write(chunk)
+        n += len(chunk)
+    return n
+
+
 def _entries(
-    items: list[tuple[str, bytes]],
+    items: list[tuple[str, bytes | IO[bytes]]],
 ) -> Iterator[tuple[str, str, IO[bytes]]]:
     """Yield (item name, file path, stream) for each file, archives expanded."""
     for name, data in items:
+        if isinstance(data, bytes):
+            data = io.BytesIO(data)
         lower = name.lower()
         if lower.endswith(".zip"):
             reader = _zip_entries
         elif lower.endswith((".tar.gz", ".tgz")):
             reader = _tar_entries
         else:
-            yield name, name, io.BytesIO(data)
+            yield name, name, data
             continue
         try:
             for path, stream in reader(data):
@@ -116,16 +185,17 @@ def _entries(
             raise BundleError(f"Could not read archive {name}") from None
 
 
-def _zip_entries(data: bytes) -> Iterator[tuple[str, IO[bytes]]]:
-    with zipfile.ZipFile(io.BytesIO(data)) as zf:
+def _zip_entries(data: IO[bytes]) -> Iterator[tuple[str, IO[bytes]]]:
+    with zipfile.ZipFile(data) as zf:
         for info in zf.infolist():
-            if not info.is_dir():
+            # A symbolic link is skipped, as in a tar.
+            if not info.is_dir() and not stat.S_ISLNK(info.external_attr >> 16):
                 with zf.open(info) as member:
                     yield info.filename, member
 
 
-def _tar_entries(data: bytes) -> Iterator[tuple[str, IO[bytes]]]:
-    with tarfile.open(fileobj=io.BytesIO(data), mode="r:gz") as tf:
+def _tar_entries(data: IO[bytes]) -> Iterator[tuple[str, IO[bytes]]]:
+    with tarfile.open(fileobj=data, mode="r:gz") as tf:
         for info in tf:
             member = tf.extractfile(info) if info.isreg() else None
             if member is not None:
@@ -148,7 +218,7 @@ def _is_junk(basename: str) -> bool:
     return basename in JUNK_NAMES or basename.startswith("._")
 
 
-def _strip_top_folder(files: list[tuple[str, bytes]]) -> list[tuple[str, bytes]]:
+def _strip_top_folder(files: list[tuple[str, object]]) -> list[tuple[str, object]]:
     parts = [path.split("/", 1) for path, _ in files]
     tops = {p[0] for p in parts}
     if not files or len(tops) != 1 or any(len(p) < 2 for p in parts):

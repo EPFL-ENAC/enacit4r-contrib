@@ -6,8 +6,10 @@ import secrets
 import unicodedata
 from collections.abc import Callable, Sequence
 from datetime import date
+from pathlib import Path
 from typing import TYPE_CHECKING
 
+from enacit4r_contrib.bundle import FileBundle
 from enacit4r_contrib.issues import Report
 from enacit4r_contrib.pipeline import Bundle, Contributor, Receipt
 from enacit4r_contrib.repo import Repo
@@ -100,14 +102,22 @@ class GitHubPRSink:
         c = contributor
         id_ = f"{self.today():%Y-%m-%d}-{slug(c.name)}-{secrets.token_hex(3)}"
         branch = self.branch_prefix + id_
-        if self.table is None:
-            files = {
-                f"{self.folder}/{id_}/{path}": data for path, data in bundle.items()
-            }
+        # A file on disk stays there: the LFS store reads it in chunks.
+        if isinstance(bundle, FileBundle):
+            sources: dict[str, bytes | Path] = dict(bundle.files)
         else:
-            files = await self._merged(bundle)
+            sources = dict(bundle)
+        if self.table is None:
+            files = {f"{self.folder}/{id_}/{p}": s for p, s in sources.items()}
+        else:
+            files = {**sources, self.table.path: await self._merged(bundle)}
         if self.lfs is not None:
             files = await self.lfs.store(files)
+        else:
+            files = {
+                p: s.read_bytes() if isinstance(s, Path) else s
+                for p, s in files.items()
+            }
         try:
             await self.repo.create_branch_commit(
                 branch,
@@ -134,15 +144,15 @@ class GitHubPRSink:
                 log.exception("could not request reviewers on #%s", pull.number)
         return Receipt(id_, pull.url)
 
-    async def _merged(self, bundle: Bundle) -> dict[str, bytes]:
+    async def _merged(self, bundle: Bundle) -> bytes:
+        """The table of the base branch with the rows of the bundle's table."""
         t = self.table
         if t.path not in bundle:
             raise TableError(f"The bundle has no file {t.path!r}")
         current = await self.repo.get_file(t.path, ref=self.base)
-        merged = merge_rows(
+        return merge_rows(
             current, bundle[t.path], id_column=t.id_column, fill=t.fill, fixed=t.fixed
         )
-        return {**bundle, t.path: merged}
 
     async def open_count(self) -> int:
         heads = await self.repo.open_pull_heads()

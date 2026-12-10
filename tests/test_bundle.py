@@ -1,10 +1,11 @@
 import io
+import stat
 import tarfile
 import zipfile
 
 import pytest
 
-from enacit4r_contrib.bundle import BundleError, read_upload
+from enacit4r_contrib.bundle import BundleError, FileBundle, read_upload
 from enacit4r_contrib.issues import Issue
 
 ALLOW = ["*.csv", "*.zip"]
@@ -215,3 +216,78 @@ def test_unexpected_message_can_be_set():
         [("a.txt", b"x"), ("b.ply", b"y")], allow=["*.ply"], unexpected="Not a 3D model"
     )
     assert [(i.file, i.message) for i in issues] == [("a.txt", "Not a 3D model")]
+
+
+# On disk: read_upload(..., dir=...) writes each file and returns a FileBundle.
+
+
+def test_on_disk_a_zip_is_read_from_its_file_one_entry_at_a_time(tmp_path):
+    entries = [("up/a.csv", b"1"), ("up/sub/b.csv", b"22")]
+    upload = io.BytesIO(make_zip(entries, zipfile.ZIP_DEFLATED))
+    bundle, issues = read_upload([("up.zip", upload)], allow=ALLOW, dir=tmp_path)
+    assert isinstance(bundle, FileBundle) and issues == []
+    assert dict(bundle) == {"a.csv": b"1", "sub/b.csv": b"22"}
+    # Opaque local names in the folder, never the uploaded paths.
+    assert all(bundle.path(p).parent == tmp_path for p in bundle)
+    assert sorted(f.read_bytes() for f in tmp_path.iterdir()) == [b"1", b"22"]
+
+
+def test_on_disk_loose_files_and_a_tgz(tmp_path):
+    items = [("a.csv", io.BytesIO(b"1")), ("up.tgz", make_tgz([("b.csv", b"2")]))]
+    bundle, _ = read_upload(items, allow=ALLOW, dir=tmp_path)
+    assert dict(bundle) == {"a.csv": b"1", "b.csv": b"2"}
+
+
+def test_on_disk_paths_that_differ_in_case_stay_two_files(tmp_path):
+    items = [("A.csv", b"upper"), ("a.csv", b"lower")]
+    bundle, _ = read_upload(items, allow=ALLOW, dir=tmp_path)
+    assert dict(bundle) == {"A.csv": b"upper", "a.csv": b"lower"}
+
+
+@pytest.mark.parametrize("name", ["/abs.csv", "../up.csv", "a/../b.csv", "a\\b.csv"])
+def test_on_disk_hostile_zip_member_refuses_all(tmp_path, name):
+    data = make_zip([("ok.csv", b"1"), (name, b"x")])
+    with pytest.raises(BundleError, match="Unsafe path"):
+        read_upload([("up.zip", io.BytesIO(data))], allow=["*"], dir=tmp_path)
+
+
+def test_on_disk_zip_symlink_is_skipped(tmp_path):
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as zf:
+        zf.writestr("a.csv", b"1")
+        link = zipfile.ZipInfo("link.csv")
+        link.external_attr = (stat.S_IFLNK | 0o777) << 16
+        zf.writestr(link, "/etc/passwd")
+    bundle, _ = read_upload([("up.zip", buf)], allow=ALLOW, dir=tmp_path)
+    assert dict(bundle) == {"a.csv": b"1"}
+
+
+def test_on_disk_zip_bomb_stops_at_the_cap(tmp_path):
+    data = make_zip([("bomb.csv", b"0" * 10_000_000)], zipfile.ZIP_DEFLATED)
+    with pytest.raises(BundleError, match="too large"):
+        read_upload(
+            [("up.zip", io.BytesIO(data))],
+            allow=ALLOW,
+            max_file_bytes=1000,
+            dir=tmp_path,
+        )
+    # Never more than the cap plus one byte on disk.
+    assert sum(f.stat().st_size for f in tmp_path.iterdir()) <= 1001
+
+
+def test_on_disk_limits(tmp_path):
+    with pytest.raises(BundleError, match="File too large"):
+        read_upload([("a.csv", b"12345")], allow=ALLOW, max_file_bytes=4, dir=tmp_path)
+    items = [("a.csv", b"123"), ("b.csv", b"123")]
+    with pytest.raises(BundleError, match="Upload too large"):
+        read_upload(items, allow=ALLOW, max_total_bytes=5, dir=tmp_path)
+    items = [(f"{i}.csv", b"1") for i in range(3)]
+    with pytest.raises(BundleError, match="Too many files"):
+        read_upload(items, allow=ALLOW, max_files=2, dir=tmp_path)
+
+
+def test_file_bundle_reads_only_the_file_asked(tmp_path):
+    bundle = FileBundle(tmp_path)
+    bundle.add("a.csv", b"1")
+    bundle.path("a.csv").unlink()  # reading it now would fail
+    assert "a.csv" in bundle and list(bundle) == ["a.csv"] and len(bundle) == 1

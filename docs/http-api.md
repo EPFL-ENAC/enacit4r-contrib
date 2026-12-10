@@ -79,9 +79,40 @@ give a function to `client_key`.
 > run more than one replica, each replica counts separately. A restart
 > sets the counts to zero.
 
-The intake also has size limits: `max_files=500`,
-`max_file_bytes` of 50 MiB, and `max_total_bytes` of 200 MiB. Set a
-limit on the request body at the ingress too.
+The intake also has size limits. Give other values to
+`contribution_router` to change them:
+
+| Limit             | Default | Applies to                                              |
+| ----------------- | ------- | ------------------------------------------------------- |
+| `max_files`       | 5000    | The files of one upload, after archive expansion        |
+| `max_file_bytes`  | 1 GiB   | One uploaded file or archive, and one file of an archive |
+| `max_total_bytes` | 2 GiB   | All the uploaded files, and all the files after expansion |
+
+Set a limit on the request body at the ingress too, a little more than
+`max_total_bytes`.
+
+## Disk, not memory
+
+The intake keeps the files on disk, so the memory of a request stays
+about the same for 100 MB or 5 GB:
+
+1. Starlette spools each upload part to a temporary file.
+2. The router writes each file to a new folder in `tmpdir`. It expands
+   an archive one entry at a time and counts the real bytes against the
+   limits. It skips symbolic links. It refuses a path that is absolute
+   or holds `..`.
+3. The validator and the sink get a `FileBundle`. `bundle[path]` reads
+   one file. `bundle.path(path)` gives the local file.
+4. The LFS store hashes and uploads each tracked file in chunks.
+5. When the request ends, the router removes its folder, after a
+   success or a failure.
+
+`tmpdir` is the TMPDIR of the system by default. Starlette spools to
+TMPDIR too, so set TMPDIR to a folder with enough space. One upload can
+need two times `max_total_bytes` there: the spooled archive and its
+files. In Kubernetes, use an `emptyDir` volume on disk (not
+`medium: Memory`, which counts as memory) and set an
+`ephemeral-storage` limit.
 
 ## A browser client
 
