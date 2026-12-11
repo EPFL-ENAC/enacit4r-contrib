@@ -17,7 +17,7 @@ The library is a git dependency, pinned by tag:
 dependencies = ["enacit4r-contrib[github]"]
 
 [tool.uv.sources]
-enacit4r-contrib = { git = "https://github.com/EPFL-ENAC/enacit4r-contrib", tag = "0.8.1" }
+enacit4r-contrib = { git = "https://github.com/EPFL-ENAC/enacit4r-contrib", tag = "0.9.0" }
 ```
 
 ## Use it in a FastAPI backend
@@ -41,7 +41,9 @@ sink = GitHubPRSink(repo, base="main", reviewers=["curator-login"])
 app.include_router(contribution_router(Pipeline(validate, sink), allow=["*.csv"]))
 ```
 
-The router adds `POST /validate` and `POST /contributions`. The site
+The router adds `POST /validate` and `POST /contributions`. With
+`background=True`, `POST /contributions` answers at once with a job id,
+and `GET /contributions/jobs/{job}` gives the result. The site
 tells you how to write a validator, create the GitHub App, call the
 endpoints from the browser, and test your integration.
 
