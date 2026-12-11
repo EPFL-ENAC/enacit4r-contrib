@@ -1,5 +1,26 @@
 # Changelog
 
+## 0.9.0
+
+- `contribution_router(background=True)`: `POST /contributions` answers
+  `202 {"job": "<id>", "state": "queued"}` when the upload passes the
+  intake, and a task of the same process does the submission. Use it
+  when a proxy cuts a request before the submission ends. The default
+  is `False`: nothing changes.
+- With `background=True`, `GET /contributions/jobs/{job}` answers
+  `{"job": id, "state": "queued"}` or `"running"`, then
+  `{"job": id, "state": "done", "status": int, "result": ...}`.
+  `status` and `result` are the status code and the body of the answer
+  without `background`. An unknown or expired job answers 404.
+- One job runs at a time. `max_waiting` (default 5) is the most jobs
+  that can wait: over it, `POST /contributions` answers 429. `job_ttl`
+  (default 3600) is the seconds that a finished job stays readable.
+- The job owns the temporary folder of its request and removes it when
+  the job ends.
+- The jobs are kept in the memory of the process. A restart loses the
+  jobs that run or wait. Several replicas or processes need a shared
+  store.
+
 ## 0.8.1
 
 - `GitHubRepo.commit_tree` sends each text file inside the tree request, in

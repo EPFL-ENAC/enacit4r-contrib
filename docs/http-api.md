@@ -13,6 +13,7 @@ client.
 | `POST /validate`      | Check the files. Nothing is stored.         |
 | `POST /contributions` | Check the files again, then submit them.    |
 | `GET /contributions/{id}/state` | The state of a draft. Only with `public_state`. |
+| `GET /contributions/jobs/{job}` | The state of a submission, then its result. Only with `background=True`. |
 
 The two endpoints take `multipart/form-data`. Each file is one part in
 the field `files`. The file name of the part is the relative path of
@@ -52,19 +53,73 @@ The body of an answer has one of two shapes. A report is
 | `POST /validate`      | 400    | `{"detail": str}`            | The upload is refused, for example a bad path or a large file |
 | `POST /validate`      | 503    | `{"detail": str}`            | The validator raised an exception          |
 | `POST /contributions` | 201    | Report, with `id` and `url`  | The review request is open                 |
+| `POST /contributions` | 202    | `{"job": str, "state": "queued"}` | The job is accepted. Only with `background=True`. |
 | `POST /contributions` | 400    | `{"detail": str}`            | The upload is refused                      |
 | `POST /contributions` | 422    | Report                       | The data has one or more errors            |
 | `POST /contributions` | 422    | `{"detail": [error, ...]}`   | A contributor field is not valid           |
-| `POST /contributions` | 429    | `{"detail": str}`            | The rate limit or the review-queue limit   |
+| `POST /contributions` | 429    | `{"detail": str}`            | The rate limit, the review-queue limit, or `max_waiting` with `background=True` |
 | `POST /contributions` | 502    | `{"detail": str}`            | The sink failed. Nothing is submitted.     |
 | `POST /contributions` | 503    | `{"detail": str}`            | The router has `enabled=False`             |
 
 In a 422 answer, `issues` tells you that the data has errors. A
 `detail` tells you that a contributor field has an error.
 
+## Submit in the background
+
+Use `background=True` when a proxy cuts a request before a submission
+can end. A submission runs the validator, uploads the files and opens
+the review request. This can take more than one minute.
+
+```python
+contribution_router(pipeline, allow=["*.csv"], background=True)
+```
+
+With `background=True`, `POST /contributions` does the intake in the
+request: the contributor fields, the paths and the limits. A refused
+upload gets the same answer as before (400, 422, 429 or 503). When the
+upload passes the intake, the answer is
+`202 {"job": "<id>", "state": "queued"}`. A task in the same process
+then does the submission.
+
+The browser polls `GET /contributions/jobs/{job}`:
+
+| Status | Body                                                         | Meaning                          |
+| ------ | ------------------------------------------------------------ | -------------------------------- |
+| 200    | `{"job": id, "state": "queued"}`                             | The job waits for another job    |
+| 200    | `{"job": id, "state": "running"}`                            | The submission runs              |
+| 200    | `{"job": id, "state": "done", "status": int, "result": ...}` | The submission ended             |
+| 404    | `{"detail": "No such job"}`                                  | The job is unknown or too old    |
+
+In a job that is done, `status` and `result` are the status code and
+the body that `POST /contributions` answers without `background`: 201
+with `id` and `url`, 422 with the report, 429 when the review queue is
+full, 502 when the sink failed.
+
+The job id is a random secret. Only the browser that has the id can
+read the result.
+
+| Parameter     | Default | Meaning                                              |
+| ------------- | ------- | ---------------------------------------------------- |
+| `background`  | `False` | Answer 202 and do the submission in a job            |
+| `max_waiting` | 5       | The most jobs that can wait for the running job      |
+| `job_ttl`     | 3600    | The seconds that a job stays readable after its end  |
+
+One job runs at a time. If `max_waiting` jobs wait already,
+`POST /contributions` answers 429 and removes the files. This refusal
+does not count for the rate limit of the client.
+
+> Note: The jobs are kept in the memory of the process. A restart
+> loses the jobs that run or wait, and the poll then answers 404. If
+> you run more than one replica or process, a poll can reach a process
+> that does not know the job. Use `background=True` with one replica
+> and one process. Several replicas need a shared store, and this
+> library has none.
+
 ## Limits
 
 The router protects the review queue with two limits. Both give 429.
+With `background=True`, the review-queue limit gives 429 in the result
+of the job, and `max_waiting` is a third limit.
 
 - Rate limit: each client can submit 10 contributions in each hour.
   Change it with `rate_limit=(attempts, seconds)`.
@@ -105,12 +160,14 @@ about the same for 100 MB or 5 GB:
    one file. `bundle.path(path)` gives the local file.
 4. The LFS store hashes and uploads each tracked file in chunks.
 5. When the request ends, the router removes its folder, after a
-   success or a failure.
+   success or a failure. With `background=True`, the job removes the
+   folder when the job ends.
 
 `tmpdir` is the TMPDIR of the system by default. Starlette spools to
 TMPDIR too, so set TMPDIR to a folder with enough space. One upload can
 need two times `max_total_bytes` there: the spooled archive and its
-files. In Kubernetes, use an `emptyDir` volume on disk (not
+files. With `background=True`, the folders of `max_waiting` + 1 jobs
+can be there at the same time. In Kubernetes, use an `emptyDir` volume on disk (not
 `medium: Memory`, which counts as memory) and set an
 `ephemeral-storage` limit.
 

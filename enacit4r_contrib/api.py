@@ -7,16 +7,20 @@ filename carries the relative path ("masonry_walls/02_fd_curve/fd_curve_X.csv").
 `allow` globs match after read_upload strips a top folder shared by all files.
 
 The files of a request go to a temporary folder on disk (in `tmpdir`, default
-the TMPDIR of the system) and the request removes it when it ends.
+the TMPDIR of the system) and the request removes it when it ends. With
+`background=True`, a submission that passes intake becomes a job: the job owns
+the folder and removes it when it ends.
 """
 
 import asyncio
 import json
 import logging
+import secrets
 import tempfile
 import time
 from collections import defaultdict, deque
 from collections.abc import Awaitable, Callable
+from dataclasses import dataclass
 
 from fastapi import APIRouter, Depends, Request
 from fastapi.responses import JSONResponse
@@ -52,6 +56,17 @@ def _no_identity() -> None:
     return None
 
 
+@dataclass
+class _Job:
+    """One background submission. `status` and `result` are the status code
+    and the JSON body that the synchronous route answers."""
+
+    state: str = "queued"  # then "running", then "done"
+    status: int | None = None
+    result: dict | None = None
+    ended: float = 0.0
+
+
 def contribution_router(
     pipeline: Pipeline,
     *,
@@ -69,6 +84,10 @@ def contribution_router(
     unexpected: str = "Unexpected file: not part of the template",
     identity: Callable | None = None,
     tmpdir: str | None = None,
+    background: bool = False,
+    max_waiting: int = 5,
+    job_ttl: float = 3600,
+    clock: Callable[[], float] = time.monotonic,
 ) -> APIRouter:
     """POST /validate checks an upload; POST /contributions submits it.
 
@@ -82,6 +101,14 @@ def contribution_router(
     values replace the same fields of the form.
     tmpdir: where each request writes its files, then removes them. The default
     is the TMPDIR of the system, where Starlette also spools the upload.
+    background=True: POST /contributions answers 202 with a job id when the
+    upload passes intake, and the submission runs in a task of this process.
+    GET /contributions/jobs/{job} gives the state of the job, then its result.
+    One job runs at a time. Use it when a proxy cuts a long request.
+    max_waiting: the most jobs that can wait for the running one. Over it,
+    POST /contributions answers 429.
+    job_ttl: the seconds that a finished job stays readable.
+    clock: the clock of the job table, in seconds. A test can replace it.
     """
     router = APIRouter()
     max_attempts, window = rate_limit
@@ -89,6 +116,12 @@ def contribution_router(
     # between replicas (several replicas need a shared store such as Redis).
     # Keys are never dropped, so memory grows with distinct clients.
     attempts: dict[str, deque[float]] = defaultdict(deque)
+    # Job table kept in this process: a restart loses the running and the
+    # waiting jobs, and their clients then get 404. It is not shared between
+    # replicas or processes (several of them need a shared store such as Redis).
+    jobs: dict[str, _Job] = {}
+    tasks: set[asyncio.Task] = set()  # asyncio holds only weak references
+    slot = asyncio.Semaphore(1)
 
     async def read_files(form, dir: str) -> tuple:
         """Write every `files` part to `dir`, archives expanded, refusing past
@@ -188,10 +221,23 @@ def contribution_router(
             seen.popleft()
         if len(seen) >= max_attempts:
             return _detail(429, "Too many contributions from you. Try again later.")
-        with tempfile.TemporaryDirectory(dir=tmpdir, prefix="contrib-") as dir:
-            return await submit(request, verified, seen, now, dir)
+        tmp = tempfile.TemporaryDirectory(dir=tmpdir, prefix="contrib-")
+        try:
+            ready = await intake(request, verified, seen, now, tmp.name)
+            if isinstance(ready, JSONResponse):
+                return ready
+            if not background:
+                status, body = await outcome(*ready)
+                return body if status == 201 else JSONResponse(body, status)
+            id = start_job(tmp, *ready)
+            tmp = None  # the job owns the folder now
+            return JSONResponse({"job": id, "state": "queued"}, status_code=202)
+        finally:
+            if tmp is not None:
+                tmp.cleanup()
 
-    async def submit(request: Request, verified, seen, now, dir: str):
+    async def intake(request: Request, verified, seen, now, dir: str):
+        """The answer of a refused upload, else (bundle, person, issues)."""
         async with request.form(max_files=max_files) as form:
             try:
                 person = read_contributor(form, verified)
@@ -210,21 +256,67 @@ def contribution_router(
         # Re-check after the awaits above: parallel requests passed the first check.
         if len(seen) >= max_attempts:
             return _detail(429, "Too many contributions from you. Try again later.")
+        if background:
+            # No await between this check and the insert into `jobs`.
+            drop_expired_jobs()
+            if sum(job.state != "done" for job in jobs.values()) > max_waiting:
+                return _detail(
+                    429, "Too many submissions wait on the server. Try again later."
+                )
         seen.append(now)
+        return bundle, person, issues
+
+    async def outcome(bundle, person, issues) -> tuple[int, dict]:
+        """Submit, and give the status code and the JSON body of the answer."""
         try:
             report, receipt = await pipeline.submit(bundle, person, issues)
         except QueueFull:
-            return _detail(
-                429, "Too many contributions wait for review. Try again later."
-            )
+            detail = "Too many contributions wait for review. Try again later."
+            return 429, {"detail": detail}
         except Exception:
             log.exception("contribution submit failed")
-            return _detail(
-                502, "Could not open the review request. Nothing was submitted."
-            )
+            detail = "Could not open the review request. Nothing was submitted."
+            return 502, {"detail": detail}
         if receipt is None:
-            return JSONResponse(report.to_dict(), status_code=422)
-        return {**report.to_dict(), "id": receipt.id, "url": receipt.url}
+            return 422, report.to_dict()
+        return 201, {**report.to_dict(), "id": receipt.id, "url": receipt.url}
+
+    def start_job(tmp, bundle, person, issues) -> str:
+        # The result holds the review URL, so the id must not be guessable.
+        id = secrets.token_urlsafe(16)
+        job = jobs[id] = _Job()
+
+        def ended(task: asyncio.Task) -> None:
+            tasks.discard(task)
+            # A task cancelled before its first step never ran its `finally`.
+            tmp.cleanup()
+            if job.state != "done":  # cancelled: no result to read
+                jobs.pop(id, None)
+
+        task = asyncio.create_task(run(job, tmp, bundle, person, issues))
+        tasks.add(task)
+        task.add_done_callback(ended)
+        return id
+
+    async def run(job: _Job, tmp, bundle, person, issues) -> None:
+        """The job: wait for the slot, submit, keep the answer, remove the folder."""
+        try:
+            async with slot:
+                job.state = "running"
+                job.status, job.result = await outcome(bundle, person, issues)
+            job.ended = clock()
+            job.state = "done"
+        finally:
+            tmp.cleanup()
+
+    def drop_expired_jobs() -> None:
+        now = clock()
+        for id in [
+            id
+            for id, job in jobs.items()
+            if job.state == "done" and now - job.ended >= job_ttl
+        ]:
+            del jobs[id]
 
     if public_state is not None:
 
@@ -234,5 +326,22 @@ def contribution_router(
             if state is None:
                 return _detail(404, "No such contribution")
             return {"id": id, "state": state}
+
+    if background:
+
+        @router.get("/contributions/jobs/{job}")
+        async def contribution_job(job: str):
+            drop_expired_jobs()
+            found = jobs.get(job)
+            if found is None:
+                return _detail(404, "No such job")
+            if found.state != "done":
+                return {"job": job, "state": found.state}
+            return {
+                "job": job,
+                "state": "done",
+                "status": found.status,
+                "result": found.result,
+            }
 
     return router
