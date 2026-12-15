@@ -5,10 +5,8 @@ library at version 0.5.0. It tells which parts resslab-hub can give to
 the library now, which parts need a new version, and which parts stay
 in resslab-hub. Read it before you plan version 0.6.0.
 
-resslab-hub is AGPL and the library is MIT. The library team wrote this
-study from the behavior of resslab-hub, not from its code. A library
-feature that comes from this list starts from a written specification.
-The builder of that feature does not read the resslab-hub code.
+resslab-hub is AGPL and the library is MIT. EPFL owns both, so you can
+read the code of resslab-hub and take parts of it for the library.
 
 ## What resslab-hub does
 
