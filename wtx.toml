@@ -1,0 +1,75 @@
+# wtx: every branch gets its own worktree, ports, tmux session and agent.
+# Reference for every key: https://github.com/EPFL-ENAC/wtx/blob/main/docs/schema.md
+schema_version = 1
+
+[repo]
+name = "enacit4r-contrib"
+base_branch = "main"
+# The single source for the push guard, the completion and the deny rules.
+protected_branches = ["main"]
+
+# One offset per worktree, one port per family at that offset.
+[ports]
+
+[[ports.family]]
+name = "docs"
+main = 8000   # what the main checkout keeps
+
+[deps]
+
+[[deps.step]]
+if_missing = ".venv"
+cwd = "."
+run = "uv sync --frozen --all-extras"
+
+# The agent pane fills the left half, the rest stack on the right.
+[panes]
+
+[[panes.pane]]
+name = "agent"
+role = "agent"
+
+[[panes.pane]]
+name = "shell"
+role = "shell"
+
+[agent]
+tool = "claude"
+llm = "opus"
+subagent_model = "sonnet"
+auto_compact_window = 500000
+explore_agent_model = "haiku"
+
+# Plan on one model, implement on another. A brief starts on
+# plan_model in plan mode. With Claude, accepting the plan carries
+# the same conversation on to build_model, at the effort the plan
+# asked for. With opencode the agent switch does it, and the
+# effort routing does not apply.
+[agent.orchestration]
+enabled = true
+plan_model = "fable"
+plan_effort = "low"
+build_model = "opus"
+build_effort = "xhigh"
+
+# Added to the baseline wtx ships. A repo can tighten, never loosen.
+[permissions]
+allow = ["Bash(make lint)", "Bash(make test)", "Bash(make build)", "Bash(make docs-build)", "Bash(uv run ruff *)", "Bash(uv run pytest *)"]
+deny = ["Bash(git tag *)", "Bash(git push --tags*)", "Bash(git push * --tags*)", "Bash(git push --follow-tags*)", "Bash(git push * --follow-tags*)", "Bash(git push * refs/tags/*)"]
+
+# Run by `wtx land --local` and by a local merge.
+[checks]
+lint = ["make lint"]
+test = ["make test"]
+
+[[repos]]
+name = "resslab-hub"
+path = "../resslab-hub"
+access = "read"   # read free, never writable
+base_branch = "dev"
+
+[[repos]]
+name = "arema"
+path = "../arema"
+access = "read"   # read free, never writable
+base_branch = "main"
