@@ -24,89 +24,9 @@ the review page.
 
 ## Overview
 
-The parts, and who talks to whom. The boxes marked "project" are not in the
-library.
+![The path of a contribution: form, checks, pull request, review, merge, database. An edit adds a commit on the same pull request.](img/design-1.0-path.png)
 
-```mermaid
-flowchart LR
-  subgraph browser["Browser (project)"]
-    form["Contribution form"]
-    review["Review page"]
-    admin["Admin page"]
-  end
-
-  subgraph backend["Backend of the project"]
-    subgraph lib["enacit4r-contrib 1.0"]
-      capi["api.py<br/>send, edit"]
-      cur["curation.py<br/>queue, detail"]
-      adm["admin.py<br/>account, members, invitations"]
-      roles["roles.py<br/>the role of an account"]
-      kcm["keycloak.py<br/>token and users"]
-      sink["sinks.py<br/>merge rows, open and edit the pull request"]
-      ghm["github.py"]
-    end
-    val["Validators (project)"]
-  end
-
-  kc[("Keycloak<br/>realm external")]
-  repo[("Data repository<br/>on GitHub")]
-  db[("Database<br/>(project)")]
-
-  browser -- "sign-in" --> kc
-  form --> capi
-  review --> cur
-  admin --> adm
-  capi --> val
-  capi --> sink
-  capi --> roles
-  cur --> roles
-  adm --> roles
-  roles --> kcm
-  roles -- "permission" --> ghm
-  sink --> ghm
-  cur --> ghm
-  kcm -- "client roles, links" --> kc
-  ghm -- "GitHub App" --> repo
-  repo -- "after the merge (project)" --> db
-```
-
-The life of one contribution, from the form to the database:
-
-```mermaid
-sequenceDiagram
-  actor C as Contributor
-  participant B as Backend (library)
-  participant K as Keycloak
-  participant G as Data repository
-  actor R as Curator
-
-  C->>K: Sign in
-  K-->>C: Token
-  C->>B: POST /contributions (files)
-  B->>B: Role is contributor or more?
-  B->>B: Validate the files
-  B->>G: Read the tables of the base branch
-  B->>G: One branch, one commit, one pull request
-  B-->>C: number, head_sha
-  G-->>R: Review requested
-
-  R->>B: GET /contributions/{number}
-  B->>G: Head tables and base tables
-  B-->>R: The new rows and files
-
-  opt Something to fix
-    C->>B: PUT /contributions/{number} (files, head_sha)
-    alt The branch moved
-      B-->>C: 409, load the page again
-    else
-      B->>G: A new commit on the same pull request
-      B-->>C: new head_sha
-    end
-  end
-
-  R->>G: Approve and merge, on GitHub
-  G->>G: The workflow of the project loads the data
-```
+![The modules of the library. github.py talks to GitHub, keycloak.py talks to Keycloak, and the routers ask roles.py who the person is.](img/design-1.0-modules.png)
 
 ## How sure the facts are
 
@@ -271,22 +191,6 @@ no computed role, and drop `ADMIN_EMAILS`.
 2. If no source gives a role, a signed-in account is `viewer`.
 3. If the account is blocked, it has no role. This wins over each source.
 4. The answer has the role and each source with what it gives.
-
-```mermaid
-flowchart TD
-  start["An account signs in"] --> blocked{"Client role<br/>blocked?"}
-  blocked -- "yes" --> none["No role at all"]
-  blocked -- "no" --> src["Read the three sources"]
-  src --> app["app<br/>client role in the token<br/>needs a verified address"]
-  src --> gh["github<br/>permission of the linked account"]
-  src --> ac["academic<br/>domain of the verified address"]
-  app -- "contributor, curator, admin" --> best["Keep the strongest"]
-  gh -- "write, maintain: curator<br/>admin: admin" --> best
-  ac -- "contributor" --> best
-  best --> found{"At least one?"}
-  found -- "yes" --> role["This role, with the list of sources"]
-  found -- "no" --> viewer["viewer"]
-```
 
 | Source     | Gives                                                   | Read from                                            |
 | ---------- | ------------------------------------------------------- | ---------------------------------------------------- |
@@ -1217,21 +1121,6 @@ Then the three branches have the same files, and the merge has no conflict.
 
 No branch changes these two files after. If a type is wrong, the branch
 stops and says it.
-
-```mermaid
-flowchart LR
-  types["First commit<br/>account.py<br/>testing_accounts.py"]
-  kc["feat/keycloak-accounts<br/>sign-in, users, invitations"]
-  ro["feat/roles<br/>roles, admin routes"]
-  pr["feat/pr-first<br/>pull request, edit, review routes"]
-  wire["Wiring<br/>__init__.py, docs, 1.0.0"]
-  types --> kc
-  types -- "cherry-pick" --> ro
-  types -- "cherry-pick" --> pr
-  kc --> wire
-  ro --> wire
-  pr --> wire
-```
 
 ### Who owns what
 
