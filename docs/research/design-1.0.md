@@ -54,11 +54,13 @@ The path of a contribution in 0.10.0:
 | Refresh      | Library     | An action puts the other open contributions on top of the new base branch |
 | Load         | Project     | Its own workflow loads the merged tables. No workflow pushes to the base branch |
 
-The picture below shows the modules with the accounts and the roles. It is
-older than this version of the note, so `prepare.py`, `ingest.py`,
-`caps.py`, `ids.py` and `refresh.py` are not on it.
+![The path of a contribution: form, checks, prepare, pull request, review, merge, load. An edit adds a commit on the same pull request. The refresh puts the other open contributions on top of the new base.](img/design-1.0-path.png)
 
-![The modules of the library. github.py talks to GitHub, keycloak.py talks to Keycloak, and the routers ask roles.py who the person is.](img/design-1.0-modules.png)
+The main modules are below. The ones in the dashed box come after the
+Keycloak test. The red line is the identity: in 0.10.0 the project gives it,
+later `roles.py` does.
+
+![The modules of the library. In 0.10.0, api.py, curation.py, sinks.py and github.py, with the refresh action on GitHub. After the Keycloak test, admin.py, roles.py and keycloak.py.](img/design-1.0-modules.png)
 
 ## How sure the facts are
 
