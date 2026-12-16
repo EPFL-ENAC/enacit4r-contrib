@@ -1,30 +1,62 @@
 ---
 status: research
-last_updated: 2026-12-15
-summary: What version 1.0 of the library does, its public API, and how three branches build it.
+last_updated: 2026-12-16
+summary: What versions 0.10.0 and 1.0.0 of the library do, their public API, and which branch builds what.
 ---
 
-# Design of version 1.0
+# Design of 0.10.0 and 1.0.0
 
-This note is the design of `enacit4r-contrib` 1.0. Three agents build
-from it at the same time, so it gives the types, the signatures and the
-owner of each file. Nothing here exists in the code yet.
+This note is the design of the next releases of `enacit4r-contrib`. The
+agents build from it, so it gives the types, the signatures and the owner
+of each file. Nothing here exists in the code yet.
 
 Today each project on the library writes its own sign-in, its roles, its
 admin page and the edit of an open contribution. resslab-hub wrote all of
-this. AREMA wrote the users and the roles with Keycloak. Version 1.0 takes
-the good parts of both. A project gives three things:
+this. AREMA wrote the users and the roles with Keycloak. The library takes
+the good parts of both.
 
-- A data repository: `owner/name` and a branch.
-- A GitHub App on this repository.
-- A Keycloak client.
+This is the second version of the note, after the
+[review of guilbep](https://github.com/EPFL-ENAC/enacit4r-contrib/pull/15)
+and the decisions of Pierre.
 
-It gets the sign-in, the roles, the pull request, its edit, and the API of
-the review page.
+## The releases
+
+| Release | What is in it | What a project gives | When |
+| ------- | ------------- | -------------------- | ---- |
+| 0.10.0  | The pull request part alone: real tables, edit, read back, refresh. No Keycloak, no accounts, no roles | A data repository and a GitHub App. Its own sign-in, if it has one | Now, on the branch `feat/pr-first` |
+| The next one | The accounts and the roles | A Keycloak client too | After the [Keycloak test](#the-keycloak-test) |
+| 1.0.0   | The same code, with a stable API | The same | When resslab-hub and eesd both run it in production |
+
+Two projects test 0.10.0:
+
+- resslab-hub. The contributor gives the ids. One contribution adds rows to
+  nine tables at most.
+- eesd, the modern masonry walls project (`eesd-modern-masonry-walls-db`,
+  with its data package `mmw-data`). The CSVs of its data repository are the
+  master copy. The ids are a counter, the photos get a new name, and the
+  main CSV has four header rows.
+
+To build 0.10.0, read sections 5, 6 and 7, then the work split. Sections 1
+to 4 are for after the Keycloak test.
 
 ## Overview
 
-![The path of a contribution: form, checks, pull request, review, merge, database. An edit adds a commit on the same pull request.](img/design-1.0-path.png)
+The path of a contribution in 0.10.0:
+
+| Step         | Who         | What happens                                                              |
+| ------------ | ----------- | ------------------------------------------------------------------------- |
+| Form         | Contributor | Sends the files                                                           |
+| Checks       | Library     | The size caps, then the validator of the project                          |
+| Prepare      | Project     | Its `prepare` function gives the final rows, ids and file names           |
+| Pull request | Library     | One branch, one commit, one pull request with the final data              |
+| Review       | Curator     | Reads the new rows and files. The owner or a curator can edit             |
+| Merge        | Curator     | On GitHub                                                                 |
+| Refresh      | Library     | An action puts the other open contributions on top of the new base branch |
+| Load         | Project     | Its own workflow loads the merged tables. No workflow pushes to the base branch |
+
+The picture below shows the modules with the accounts and the roles. It is
+older than this version of the note, so `prepare.py`, `ingest.py`,
+`caps.py`, `ids.py` and `refresh.py` are not on it.
 
 ![The modules of the library. github.py talks to GitHub, keycloak.py talks to Keycloak, and the routers ask roles.py who the person is.](img/design-1.0-modules.png)
 
@@ -33,12 +65,14 @@ the review page.
 The facts about Keycloak come from the docs and the source of version
 26.8.2, read on 2026-12-15. The version that runs on
 `enac-it-sso2.epfl.ch` is not known. When a fact is not proved, the text
-says "not sure". The links are in [Sources](#sources).
+says "not sure" or "not tested". The links are in [Sources](#sources).
 
 ## 1. Sign-in options
 
-Recommendation: GitHub, and e-mail with a password, for the first release.
-Ask OPS to add ORCID. No e-mail code in 1.0.
+Status: after the [Keycloak test](#the-keycloak-test). Not in 0.10.0.
+
+Recommendation: GitHub, and e-mail with a password. Ask OPS to add ORCID.
+No e-mail code in 1.0.
 
 | Way in                 | What Keycloak does                                  | What it needs                                   | In 1.0              |
 | ---------------------- | --------------------------------------------------- | ----------------------------------------------- | ------------------- |
@@ -58,7 +92,7 @@ extensions do it: `p2-inc/keycloak-magic-link` (Elastic License, not a free
 one) and `for-keycloak/email-otp-authenticator`. Each one is a JAR file in
 the server that all the projects share. OPS must install it, build the
 server again, change the sign-in flow, and do it again at each upgrade.
-This cost is too high for the first release.
+This cost is too high for 1.0.
 
 The password has one good side: a person has one account for all the
 projects of the `realm`. A person who has an account in AREMA signs in to
@@ -111,14 +145,17 @@ For each project and each environment (dev, stage, prod):
 
 The last point gives a lot: with `manage-users`, the backend of one project
 can change each account of the `realm`, also the accounts of the other
-projects. AREMA has this today. The fine-grained admin permissions of
-Keycloak 26.2 can limit a service account to the roles of one client. This
-is a question for OPS.
+projects. AREMA has this today, and the wiki asks for it for each app, so
+the team accepted the risk. It stays a risk: one stolen secret is enough.
+The fine-grained admin permissions of Keycloak 26.2 can limit a service
+account to the roles of one client. This is a question for OPS.
 
 The `github_login` mapper of the [sign-in study](sign-in-keycloak.md) is
 not necessary anymore. The backend reads the link itself.
 
 ## 2. Linked accounts
+
+Status: after the [Keycloak test](#the-keycloak-test). Not in 0.10.0.
 
 Recommendation: Keycloak does the link, the backend only reads it.
 
@@ -168,19 +205,45 @@ change the address of the account in Keycloak, or an admin sets their role.
 
 ### How the backend reads the token
 
-The library uses `enacit4r-auth` 0.8.0 for the Keycloak clients, with three
-changes around it:
+`enacit4r-auth` reads it. The next part says what must change there.
 
-- It reads the claims, not the `User` model. `User` needs a first name and
-  a last name, and a GitHub account can have none.
-- It makes sure that the token is for a client of the project (claim
-  `azp`). The token of another project of the same `realm` is refused.
-  `enacit4r-auth` does not do this.
-- It keeps the public key of the `realm` in memory. Today `decode_token`
-  asks Keycloak for this key at each request, and blocks the event loop
-  during the call.
+### What goes in `enacit4r-auth`
+
+Decided, with the yes of Yannick: the account code goes in `enacit4r-auth`.
+This library keeps the role rule and the routes. So AREMA can use the
+accounts too, and nobody writes the Keycloak calls twice.
+
+Version 0.8.0 has three problems to fix first:
+
+| Problem in 0.8.0 | Fix |
+| ---------------- | --- |
+| `decode_token` asks Keycloak for the public key at each request, and blocks the event loop. The calls of `KeycloakAdminService` block it too | Keep the key in memory. Read it again when a signature is wrong, once a minute at most. Use the async calls of python-keycloak (`a_...`) |
+| Nothing looks at the claim `azp`, so a token of another project of the same `realm` passes | `KeycloakService(clients=[...])` refuses a token for another client. With no `clients`, it works as today |
+| `User` and `AppUser` need a first name and a last name, and a GitHub account can have none | The names can be empty |
+
+Then these functions go there. The first one exists, the others are new
+methods of `KeycloakAdminService`:
+
+| Function | What it does | Used by |
+| -------- | ------------ | ------- |
+| `KeycloakService.get_payload(required)` | The claims of a good token | `KeycloakAccounts.account` |
+| `get_members(roles)` | The users who have one of these client roles, each with its roles. One call per role, not one per user, with all the pages | `members` |
+| `get_identities(user_id)` | The linked accounts, from `federated-identity` | `identities` |
+| `add_role(user_id, role)`, `remove_role(user_id, role)` | One client role, and the others stay. `update_user` of today writes the full list | `join`, `set_role`, `set_blocked` |
+| `invite(email, roles, *, redirect_uri, lifespan)` | Finds or creates the user, gives the roles, sends the mail. Tells if a mail was sent | `invite` |
+
+What stays here, in `keycloak.py`, is small: `KeycloakAccounts` turns the
+users of `enacit4r-auth` into `Account`, and it is the `Directory`. It knows
+what the five role names mean. `enacit4r-auth` does not know them.
+
+This library then asks for `enacit4r-auth` 0.9.0, the first version with the
+fixes and these functions. It does not exist yet. Nothing breaks for AREMA,
+because each new argument is optional. 0.10.0 of this library does not need
+it.
 
 ## 3. Roles
+
+Status: after the [Keycloak test](#the-keycloak-test). Not in 0.10.0.
 
 Recommendation: keep the strongest source, block with a client role, store
 no computed role, and drop `ADMIN_EMAILS`.
@@ -214,8 +277,9 @@ like in resslab-hub: no app role means automatic.
 | Blocked              | Client role `blocked`                                    | `enabled=false` blocks the person in the full `realm`, so in AREMA too |
 | Computed role        | Nowhere, computed at each request                        | If it is written to Keycloak, nobody knows who chose it, and it is wrong after a change on GitHub |
 
-The first `GET /account` of a person writes the `viewer` role (the join).
-It writes no other role.
+`POST /account` writes the `viewer` role (the join). The frontend calls it
+after each sign-in. It writes no other role, and does nothing for a member.
+`GET /account` only reads.
 
 ### Cache and delays
 
@@ -231,6 +295,14 @@ If GitHub or Keycloak does not answer in 5 seconds, the library keeps the
 last value, for one hour at most. Then the source gives nothing. It tries
 again after 60 seconds. An outage never makes a request fail.
 
+An old value is not silent. `Access.stale` is true, so the page can say it,
+and the library writes one log line (warning) when it starts to serve an old
+value.
+
+The docs (`sign-in.md`) must give the longest delay of a block, when the
+Keycloak test gives the life of a token. They also explain how to test
+"Trust email", because the library can't see this switch.
+
 The routes that change a role or block an account use no cache and not the
 token. They read the role of the admin again from Keycloak and from GitHub.
 The table below tells why.
@@ -243,7 +315,7 @@ The table below tells why.
 | An admin removes the app role of someone who is admin on the data repository | The person stays admin, and the page shows "admin (GitHub)". To stop them, block the account or change GitHub | Yes |
 | Someone invited as contributor gets write on the data repository later | The strongest wins: curator, from GitHub. In resslab-hub they stayed contributor | Yes |
 | Someone loses write, or unlinks GitHub | The GitHub source goes away in 60 seconds (10 minutes for an unlink). The role falls to what the other sources give | Yes |
-| A person with an academic address abuses the form | An admin blocks the account. The block wins over the academic source | Yes. A second academic address makes a second account. The rate limit and `max_open` still hold |
+| A person with an academic address abuses the form | An admin blocks the account. The block wins over the academic source | Yes. A second academic address makes a second account. The rate limit, `max_open` and the limit per account still hold |
 | The first admin of a new project | An admin of the data repository signs in with GitHub and is admin at once | Yes |
 | An admin with no GitHub account | Another admin sets `admin` in the app. If there is no other admin, OPS gives the client role `admin` in the Keycloak console | Yes |
 | A curator from the app who can't merge on GitHub | They see the queue, and they read and edit each contribution, because the App writes the commit. They can't approve or merge. `Access.github_permission` says it, so the page can show it | Yes. Merge from the app is not in 1.0 |
@@ -264,8 +336,10 @@ admin is not worth it, and a change of the setting needs a restart.
 
 ## 4. Invitations and access requests
 
-Recommendation: invitations in 1.0, kept in Keycloak. Access requests stay
-in the project.
+Status: after the [Keycloak test](#the-keycloak-test). Not in 0.10.0.
+
+Recommendation: invitations come with the accounts, kept in Keycloak. Access
+requests stay in the project.
 
 | Feature in resslab-hub   | In 1.0 | How                                                         |
 | ------------------------ | ------ | ----------------------------------------------------------- |
@@ -299,149 +373,561 @@ An access request needs a message, a status and the name of who decided.
 Keycloak has no place for this, and a small store for one feature of one
 project is too much. When a second project asks for it, look at it again.
 
+## The Keycloak test
+
+`feat/keycloak-accounts` starts after this test, and after `enacit4r-auth`
+0.9.0. The test takes one or two days, on a dev client of the `realm` `external`. "Verify email", "Trust email",
+the sync mode and the ORCID provider are for the full `realm`, and AREMA
+uses it. So OPS reads the current values, and each change is first tried on
+a local Keycloak of the same version.
+
+| Not sure | How to check it | If the answer is no |
+| -------- | --------------- | ------------------- |
+| The version is 26.3 or later | Ask OPS, the admin console shows it | Before 26.3, there is no `idp_link`. People link on the account page only. Before 26.2, there are no fine-grained permissions v2 |
+| An access token lives 5 minutes | Sign in on the dev client and read `exp - iat` in the token | Over 15 minutes, a block takes too long. Then `Roles` reads the block from Keycloak, kept for 60 seconds |
+| People see the page "Linked accounts" | Open `/realms/external/account` with a normal account, not an admin | `idp_link` still makes the link. To remove one, the library needs one more route, `DELETE /account/links/{provider}` |
+| `idp_link:github` works with keycloak-js | Link a GitHub account from a test page, then read `federated-identity` with the service account | People link on the account page. If this page is hidden too, only a person who signs in with GitHub has the `github` source |
+| ORCID works as a generic provider | On the local Keycloak, with a client of the ORCID sandbox: sign in, and make sure that `userId` is the iD | ORCID is not a way in. The iD stays a field of the form |
+| Fine-grained permissions limit the service account to one client | Give it only the roles of the dev client. Then try to reset a password and to give a role of another client. The two must answer 403 | `manage-users` stays, because the team accepted this risk |
+| "Verify email" is on | Register with an address and don't open the mail. Keycloak must not let you in | The rule still holds, because a role needs a verified address. The app must show "prove your address" and have the mail sent again |
+| "Trust email" is off on GitHub and Google | Sign in with a new GitHub account. `email_verified` must be false until you open the mail of Keycloak | If OPS can't turn it off, the project gives no `is_academic`. An admin gives `contributor` by hand |
+| The sync mode is not `force` | Change the address in Keycloak, sign in again with GitHub, and read the address | A GitHub sign-in changes the address, and the role can change with it. The library can't fix this, so ask OPS again |
+| The mail of an invitation arrives, and proves the address | Call `execute-actions-email` on a test account | No `POST /admin/invitations`. The person signs in first, then an admin gives the role |
+
+The result goes in this note, with the date, before the branch starts.
+
 ## 5. The pull request
 
-Recommendation: `GitHubPRSink` takes a list of tables, and one method edits
-an open contribution. Nothing is stored outside of git.
+This is 0.10.0. Recommendation: the project gives one function, `prepare`,
+that makes the final files. The sink writes them in one pull request, and
+an action keeps the open ones mergeable. Nothing is stored outside of git.
 
-### Several tables in one contribution
+### `prepare`, the function of the project
 
-`GitHubPRSink(tables=[...])` takes one `TableMerge` per table. resslab-hub
-gives nine.
+```python
+async def prepare(bundle: Bundle, base: Base, taken: Taken) -> Changes: ...
+```
+
+The sink calls it after the validator, and before it writes anything.
+
+| Argument | What it is |
+| -------- | ---------- |
+| `bundle` | The upload. The files stay on the disk. `source(bundle, path)` gives a path and not the bytes |
+| `base`   | The base branch at one commit: `base.paths` (each path with its blob sha) and `await base.read(path)`. No checkout |
+| `taken`  | The ids in use: in the base tables, in each open contribution, and in this one when it is an edit |
+
+It gives back a `Changes`:
+
+- `files`: path in the repository, to content. A content is `bytes` for a
+  table, or a `Path` for a photo. The sink reads one file at a time, so the
+  135 MB of photos of eesd are never in memory together.
+- `deletions`: paths to remove. Empty for a contribution.
+- `notes`: lines for the body of the pull request, for example "the
+  Reference X has no citation yet".
+
+If the data is not good, `prepare` raises `IngestError` with its issues. The
+sink turns it into `Refused`, and the router answers 422. Any other error is
+a 502.
+
+The default is `merge_tables(tables)`, made from the `TableMerge` list. It
+fits resslab-hub:
 
 - If a file of the bundle is at the path of a table, its rows go at the end
   of the table of the base branch.
 - Each other file goes in the repository at its own path.
-- A bundle must hold one table at least. All is in one commit and one pull
-  request.
+- A bundle must hold one table at least.
 
-If one table is refused, nothing is written. The sink refuses these cases
-with `Refused`, and the router answers 422 with one issue per problem:
+For eesd, `prepare` is the ingest of `mmw-data`: it gives the numbers,
+renames the files, and adds the rows of the References CSV.
 
-- An id is already in the table, or appears twice.
+`tables` is always necessary, also with a `prepare`. The read of a
+contribution, `taken` and the refresh need to know which files are tables.
+
+After `prepare`, the sink refuses with `Refused`, and writes nothing, when:
+
+- An id is in the base table or in an open contribution, or appears twice.
 - A column is not in the table.
-- A file, not a table, already exists on the base branch. In the
-  `submissions/` mode a contribution could not write over the data. In this
-  mode it can, so the sink must look.
+- A file that is not a table already exists on the base branch.
 
-The project must keep `allow` narrow. It is the list of the paths that a
-stranger can write in the data repository.
+If `prepare` changes a row of the base, this is a bug of the project. The
+sink raises an error, and the router answers 502.
+
+With the default `prepare`, the project must keep `allow` narrow. It is the
+list of the paths that a stranger can write in the data repository.
+
+### How the library reads `base` and `taken`
+
+`base` is one commit, so the project never sees a mix of two versions. The
+library reads the list of the paths in one request. GitHub cuts this list
+over 100,000 files or 7 MB. Then the library raises an error.
+
+For `taken`, the sink does this, in this order:
+
+1. List the open pull requests with the branch prefix, on the same base
+   branch and not from a fork.
+2. Read the head of the base branch. This comes after step 1. In the other
+   order, a contribution that is merged between the two is in no list, and
+   its number is given again.
+3. For each open contribution, read its rows. They are kept in memory with
+   the head sha as key, so the next call only reads what changed.
+
+`submit` and `update` hold one lock from step 1 to the end. So two uploads
+never get the same number from the same process. The sink also counts the
+pull requests that it opened in the last 60 seconds, because the list of
+GitHub can be late (not tested).
+
+### Several header rows
+
+`TableMerge` gets `header_rows`, 1 by default. eesd gives 4. The names of
+the columns are in the last header row.
+
+Two facts of the Database CSV of eesd change `merge_rows`:
+
+- Ten column names appear twice, for example `Vbil+ [kN]`. So when the two
+  files have the same header rows, the cells go by position. When they
+  don't, the cells go by name, and a name that appears twice is refused.
+- The file has a BOM, and 0.9.0 removes it. From 0.10.0, `merge_rows` keeps
+  the bytes of the old rows and only adds lines. The diff of the pull
+  request then shows only the new rows.
+
+### Ids that are a counter
+
+This is for a project like eesd (`N_id`), where the contributor does not
+give the id. The four rules:
+
+1. The next number is above each number of the base table and of each open
+   contribution: `next_number(taken.ids(path))`.
+2. The number never changes after. On an edit, `taken.own` has the rows that
+   this contribution already has. The browser sends the `N_id` back in the
+   row. `prepare` keeps it only if it is in `taken.own`, so nobody can
+   choose a number.
+3. A closed contribution can leave a hole. Nothing fills it, unless it was
+   the last number.
+4. A CI job in the data repository refuses a number that is used twice. This
+   is the action `check-ids/` of the library.
+
+The lock covers one process. Two replicas of the backend can give the same
+number to two pull requests. So run one replica. If it still happens:
+
+- `check-ids` compares the pull request with the base table and with the
+  open contributions that have a smaller pull request number. So only the
+  younger one is red, and the older one keeps its numbers.
+- The project makes the check required on the base branch. Then nobody can
+  merge the younger one.
+- To repair it, the owner or a curator opens the edit page and saves again.
+  `taken.own` leaves out a number that the base or an older contribution
+  has, so `prepare` gives a new one and renames the files.
+- In a project with no edit page, a curator closes the younger one, and the
+  contributor sends it again.
+
+This is the only case where a number changes, and this data was never
+merged.
+
+`Nref`, in the References CSV of eesd, is a counter too and follows the same
+rules. One more thing for eesd: two open contributions can add the same
+`Reference ID` with two numbers. `taken.open` has the rows, so `prepare` can
+add a note for the curator.
+
+### `Plan`, without a checkout
+
+`ingest.py` stays. Today `Plan` takes paths on the disk, and `apply()`
+writes them. In 0.10.0 it takes paths in the repository and writes nothing:
+
+```python
+plan = Plan()
+plan.create("data/07_fig_setup/fig_setup_0251.jpg", source(bundle, photo))
+plan.append("data/ModernMasonryDatabase_EIA_Database.csv", rows)
+return await plan.changes(base)
+```
+
+`changes(base)` runs all the checks of today, with `base.paths` in place of
+the disk. It raises `IngestError` with each problem, or it gives the
+`Changes` for the sink. `append`, `rewrite_rows`, `delete` and `create`
+stay. These go away, because there is no folder anymore: `apply`, `check`,
+`remove`, `read_folder` and `run`.
+
+For the tests of a project, and to try it on a laptop, `FolderBase(folder)`
+is a `Base` on a checkout. `FolderBase.write(changes)` writes the files.
+
+### A withdrawal
+
+A withdrawal opens a pull request too. `GitHubPRSink.propose` takes a
+function that gives a `Changes`:
+
+```python
+async def make(base: Base, taken: Taken) -> Changes:
+    return await withdraw([251], base)  # of mmw-data, it makes a Plan
+
+
+await sink.propose("withdraw/251", make, title="Withdraw N_id 251", body=reason)
+```
+
+- `Plan.rewrite_rows` leaves the placeholder row, so the number stays taken.
+  `Plan.delete` removes the files.
+- `propose` can change rows of the base and delete files. `submit` can't.
+- The branch starts with `withdraw/`, not `contrib/`. So it is not in the
+  queue, it does not count in `max_open`, and nobody can edit it in the app.
+  The refresh takes care of it.
+- If the branch exists, `propose` refuses, because the same withdrawal is
+  already open.
+
+In eesd, the workflow "Withdraw" stays. It runs a command of `mmw-data` that
+calls `propose`, in place of a push to the base branch. It uses the token of
+the GitHub App, like the refresh.
+
+### The refresh of the open contributions
+
+Each contribution adds its rows at the end of the same file. So after a
+merge, git sees a conflict on all the others. A `merge=union` line in
+`.gitattributes` changes nothing on GitHub, and the "update branch" call
+answers 422 (tested by guilbep on 2026-12-15).
+
+`refresh_all` in `refresh.py` repairs them, one after the other. For each
+open pull request with a prefix of the library:
+
+1. Compare three versions of each file: the merge base (the last commit that
+   the two branches have in common), the head of the branch, and the head of
+   the base branch.
+2. If the base branch did not change a file of this pull request, do
+   nothing. There is no conflict.
+3. Make the merge commit with the Git Data API. Its tree is the tree of the
+   base branch, with the files of the contribution added. Each table is the
+   table of the base branch, with the changes of the contribution. The
+   parents are the head of the branch, then the head of the base branch.
+4. Move the branch, never with force. If someone edited it at the same
+   time, start again from the new head, three times at most.
+
+The commit has a trailer `Refreshed-from: <old head>`. The added rows go
+after the rows of the base branch. So the rows are in the order of the
+merges, not of the numbers.
+
+Rows are compared by id, not by line:
+
+| In the contribution | On the base branch | Result |
+| ------------------- | ------------------ | ------ |
+| New row             | No row with this id | The row goes at the end |
+| New row             | The same id exists | Conflict |
+| Changed or removed row (a withdrawal) | The row did not change | The change stays |
+| Changed or removed row | The same change | Nothing to do |
+| Changed or removed row | Another change  | Conflict |
+| A file that is not a table | The same path, with another content | Conflict |
+| Any change          | Other header rows  | Conflict |
+
+On a conflict, the library writes nothing on the branch. It adds one comment
+on the pull request with the ids and the files, and goes to the next pull
+request. It does not write the same comment twice. The library can't guess
+the good value, so the owner or a curator edits the contribution, or a
+curator closes it.
+
+The action `refresh/` calls this function. The data repository adds one
+workflow:
+
+```yaml
+name: Refresh
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+concurrency:
+  group: refresh-${{ github.ref_name }}
+  cancel-in-progress: false
+permissions: {}
+jobs:
+  refresh:
+    runs-on: ubuntu-latest
+    environment: refresh
+    steps:
+      - uses: actions/create-github-app-token@v3
+        id: app
+        with:
+          client-id: ${{ vars.CONTRIB_APP_CLIENT_ID }}
+          private-key: ${{ secrets.CONTRIB_APP_PRIVATE_KEY }}
+      - uses: EPFL-ENAC/enacit4r-contrib/refresh@0.10.0
+        with:
+          token: ${{ steps.app.outputs.token }}
+          base: ${{ github.ref_name }}
+          tables: |
+            {"path": "data/ModernMasonryDatabase_EIA_Database.csv", "id_column": "N_id", "header_rows": 4}
+            {"path": "data/01_references/ModernMasonryDatabase_EIA_References.csv", "id_column": "Nref"}
+```
+
+The token:
+
+- It is a token of the GitHub App, the same App as the backend. The App
+  needs "Contents" and "Pull requests" in write.
+- With the default token of the workflow, the CI of the new commit waits for
+  a click on "Approve workflows to run".
+- The private key is in an environment `refresh` of the data repository,
+  open to the base branches only. Without this, a workflow on any branch can
+  read the key.
+
+The cost, with N open contributions:
+
+- Each merge makes N commits and N CI runs at most. With 25 open
+  contributions that are merged one by one, this is 300 commits and 300 CI
+  runs. Put a `concurrency` group with `cancel-in-progress: true` on the CI
+  of the pull requests. Then a new refresh stops the old run.
+- A refresh needs about three requests that write. GitHub allows about 80
+  per minute and 500 per hour. So with 25 open contributions, 7 merges in
+  one hour reach the limit. Then the action stops with an error. The next
+  push or a manual start does the rest, because a contribution that is up to
+  date costs no write.
+- If the rules of the repository dismiss old approvals, a refresh can remove
+  an approval. Approve and merge in the same visit.
+
+What an open editor sees: the refresh moves the branch, so the next save has
+an old `head_sha` and gets 409. The body says why:
+
+```json
+{ "detail": "...", "reason": "refreshed", "head_sha": "9f2c..." }
+```
+
+- `refreshed`: each commit since `head_sha` has a `Refreshed-from` trailer.
+  The rows of the person did not change. The page keeps what they typed,
+  takes the new `head_sha` and sends again, without a question.
+- `edited`: someone changed the contribution. The page says it, and the
+  person must load it again.
+
+Tested:
+
+- By guilbep, on a private repository with one CSV and four pull requests:
+  the conflict, the merge commit with the Git Data API, the diff that shows
+  only the rows of the contribution, and a workflow on each push.
+- On 2026-12-16, with a small script on the real Database CSV and a local
+  git: the merge by id with four header rows, a withdrawal next to new rows,
+  a conflict on a same id and on a same row, and the merge commit.
+
+Not tested:
+
+- A push with the token of the GitHub App, so that the CI runs on the new
+  commit. The docs of GitHub say that it works.
+- A base branch with a changed workflow file. GitHub can ask the App for the
+  permission "Workflows".
+- The approvals after a refresh.
+- The limits of GitHub with 25 open contributions.
 
 ### Edit an open contribution
 
-`GitHubPRSink.update` adds a commit on the same pull request. The new
-bundle replaces the old one, so the browser sends all the files again.
+`Pipeline.update` adds a commit on the same pull request.
 
 1. Read the pull request. Refuse it if it is closed, if it comes from a
    fork, or if its branch does not start with `branch_prefix`.
-2. Compare `head_sha` with the head of the branch. If it is different, raise
+2. Make sure that the person is the owner or a curator.
+3. Compare `head_sha` with the head of the branch. If it is different, raise
    `BranchMoved`. The router answers 409.
-3. For each table, find the ids that this contribution added (see below).
-   Call `merge_rows(head_table, new_rows, replace=added_ids)`. This argument
-   already exists.
-4. Compare the new ids with the current base branch. Another contribution
-   can have the same id and be merged since.
-5. Delete the files that the pull request added and that the new bundle does
-   not have. Never delete a file that the pull request only changed.
-6. Commit with `commit_on_branch`. It raises `BranchMoved` too, if the
-   branch moves during the work.
+4. Take the files to keep from the branch (see below). Run the caps and the
+   validator on the full bundle.
+5. Call `prepare`. Here `base` is the merge base and not the head of the
+   base branch. Else the rows of other people are in the diff. `taken.base`
+   has the ids of the head of the base branch, so a new id can't be one that
+   was merged since.
+6. Commit the result with `commit_on_branch`. It raises `BranchMoved` too,
+   if the branch moves during the work. The files that the pull request
+   added and that `prepare` does not give anymore are deleted.
 7. Write the new list of files and warnings in the body of the pull request.
    A marker line separates it from the part on the contributor, which stays.
 
-The commit keeps the trailers of the first commit. If the editor is not the
-submitter, it has one more trailer: `Edited-by: Name <address>`.
+The new commit repeats the trailers of the first commit. If the editor is
+not the owner, it has one more: `Edited-by: Name <address>`.
+
+If someone changed rows of the base table by hand on the branch, the edit is
+refused with 422. The person must finish this one on GitHub.
+
+### Photos and Git LFS
+
+The browser sends only what changed. `PUT` takes a field `keep`, the list of
+the files that stay:
+
+```json
+{ "07_fig_setup/W1.jpg": "data/07_fig_setup/fig_setup_0251.jpg" }
+```
+
+On the left, the path in the upload. On the right, the path in the pull
+request, as the read route gives it. The two are different in eesd, because
+the ingest renames the files. In resslab-hub they are the same.
+
+- A kept file must be one that this pull request adds. The left path must
+  pass `allow`. Else the answer is 422.
+- The library puts in the bundle what git holds. For a photo in LFS, this is
+  the pointer (a small text file that names the real file). So the validator
+  of the project must accept a pointer for a kept file.
+- `source(bundle, path)` gives a `Blob`, the sha that git already has. The
+  sink writes this sha under the new name. Nothing is sent again, to GitHub
+  or to the LFS server.
+- A file that is not in `files` and not in `keep` leaves the pull request.
+  This is how a person removes a photo. So the page must send back each path
+  that the read route gave, also the web versions of a photo.
+
+`GET /contributions/{number}/files/{path}` gives the photo, not the pointer.
+If the file is a pointer, the library asks the LFS server for the object
+(operation `download` of the batch API) and streams it. Nobody tested that
+the LFS client of eesd can also read (not sure).
+
+The file comes from a stranger, and the browser opens it on the domain of
+the app. So the route sends `X-Content-Type-Options: nosniff` and
+`Content-Security-Policy: sandbox`. Only JPEG, PNG and WebP open in the
+page. The others are a download.
 
 ### Read a contribution back
 
 `read_contribution` reads a contribution from the pull request:
 
-- The rows: the rows of the head table with an id that is not in the base
-  table.
+- The rows: the rows of the head table with an id that is not in the table
+  of the merge base. After a refresh, the merge base is the new head of the
+  base branch, so this stays right.
 - The files: what the pull request adds, outside of the tables.
 - The submitter: the trailers.
 
-The base table is the one of the merge base, the commit where the branch
-started. resslab-hub uses the current base branch. Then, if a row leaves
-the base branch after the start of the contribution, the page shows this
-row as new.
+resslab-hub compares with the current base branch. Then, if a row leaves the
+base branch after the start of the contribution, the page shows this row as
+new.
 
 A contribution adds rows. It does not change the rows of other people. But
 someone with write access can push such a change on the branch. So
 `AddedRows.changed` lists the ids of the base rows that the branch changes
 or removes. The review page must show them as a warning.
 
-### Who owns a contribution
+### Who the person is, with no sign-in in the library
 
-The owner is the address in the `Submitted-by` trailer of the first commit
-that has one. A later commit can't take the contribution. The branch must
-be on the data repository itself: in a fork, each person can write the
-trailer that they want. The code of 0.9.0 does not look at this, so
-`open_contributions` must do it in 1.0.
+0.10.0 has no accounts. The project gives the identity, with the argument
+`identity` that exists today. It is a FastAPI dependency. It now gives a
+`Person`, or None for a visitor:
 
-| Action                  | Who                                                   |
-| ----------------------- | ----------------------------------------------------- |
-| Send a contribution     | `contributor` with a verified address                 |
-| See the queue           | `curator`                                             |
-| Read one contribution   | Its owner, or a `curator`                             |
-| Edit one contribution   | Its owner if `contributor` or more, or a `curator`    |
+```python
+Person(id="4f1c...", name="Ada Lovelace", email="ada@epfl.ch", curator=False)
+```
+
+- `id` is the stable id of the account in the project. In resslab-hub, the
+  random id of the user. It can't be an address, because it is public.
+- `email` must be an address that the project verified.
+- `contributor` and `curator` say what the person can do. The project
+  decides, with its own roles.
+- `fields` has the other verified values of the form, for example the
+  institution.
+
+| Action                | Who                                              |
+| --------------------- | ------------------------------------------------ |
+| Send a contribution   | A `Person` with `contributor`. With no `identity`, each visitor, as today |
+| See the queue         | `curator`                                        |
+| Read one contribution | Its owner, or a `curator`                        |
+| Edit one contribution | Its owner with `contributor`, or a `curator`     |
+
+Without `identity`, the edit route and the read routes don't exist. eesd can
+take 0.10.0 like this, with no sign-in. It gets the ingest before the pull
+request, the refresh and the withdrawal.
+
+The owner key is a new trailer, next to `Submitted-by`:
+
+```text
+Submitted-by: Ada Lovelace <ada@epfl.ch>
+Submitter-id: 4f1c2d9e-...
+```
+
+- The id is `Person.id`. The sink writes the trailer at `submit`. With no
+  `identity`, there is no id and no trailer.
+- The owner is the `Submitter-id` of the first commit that has a
+  `Submitted-by`. A later commit can't take the contribution.
+- A person who loses or changes their address keeps their open
+  contributions.
+- The branch must be on the data repository itself. In a fork, each person
+  can write the trailer that they want. 0.9.0 does not look at this.
+
+The contributions that are open before 0.10.0 have no id. For them, the
+library compares the address of `Submitted-by` with `Person.email` and
+`Person.other_emails`, in lower case. resslab-hub does this today with all the
+verified addresses of an account. Nobody writes the old commits again. An
+edit does not add the id, so the rule stays the same until the merge.
+
+Later, with the accounts, this id is the Keycloak id. The ids of the project
+and of Keycloak are different, and an id that does not match never falls back
+to the address. So a project merges or closes its open contributions before
+it changes to Keycloak. If some stay, a curator can still edit them.
+
+### Caps
+
+| Cap | Value | Where |
+| --- | ----- | ----- |
+| Open contributions, all together | 25, as today | `Pipeline(max_open=)`, 429 |
+| Open contributions per account | 5. It does not count for a curator | `Pipeline(max_open_per_person=)`, 429 |
+| One CSV | 16 MiB and 1,000,000 cells | `Caps`, one issue on the file |
+| One photo (JPEG, PNG) | 50 megapixels, read in the header | `Caps`, one issue on the file |
+| Issues | 1000 per file, 10,000 in all | `Caps`, then one last issue says that the list is cut |
+
+- The cap per account counts the `Submitter-id` trailers. With no sign-in
+  there is no id, and the address in the form is not proved. Then only the
+  rate limit and `max_open` hold.
+- The other caps come from the Rust backend of eesd. They are in a new
+  module, `caps.py`. `Pipeline` runs `check_caps` before the validator. If a
+  file is over a cap, the validator does not run, so it never opens this
+  file.
+- `check_caps` also refuses an uploaded file that is an LFS pointer. Only a
+  kept file can be one. Else a stranger passes the photo checks with a text
+  file.
+- The issue cap cuts the answer. It does not limit the memory of the
+  validator, which must stop by itself.
+- The cap on the decoded pixels (80 MB) stays in eesd. It depends on the
+  program that makes the web versions, and the library does not decode.
 
 ### Limits
 
-- Two open contributions on the same table add rows at the same place. After
-  the merge of the first one, git reports a conflict on the second one. A
-  curator resolves it on GitHub and keeps the two blocks of rows.
-  resslab-hub has the same limit. See the open questions.
 - A table can't be in Git LFS, because the sink must read it.
-- An edit sends all the files again, also the big ones. The blobs that did
-  not change are not written again.
+- A closed pull request leaves its photos on the LFS server. Nobody removes
+  them. It is the same for a photo that an edit replaces, and for a
+  withdrawal.
+- The uploads to GitHub run one after the other, also when one is slow
+  because of LFS.
+- The data repository can't have more than 100,000 files.
+- The base table can't have the same id twice. The refresh stops with an
+  error.
 
 ## 6. What stays in the project
 
-- The validators and the rules of the data.
+- The validators, the rules of the data, and `prepare` when the ids or the
+  file names need one.
+- The sign-in and the roles, until the accounts are in the library.
 - The frontend: the editor, the review page, the admin page, keycloak-js.
+- The web versions of the photos, made in `prepare`. It can write temporary
+  files in the folder of the bundle.
 - The load into the database after the merge, and the workflow that starts
   it.
 - The rules and the checks of the data repository on GitHub.
 - The approval and the merge, which stay on GitHub.
 - The access requests, and the mails with the text of the project.
 - The verification pull requests of resslab-hub, which change a status
-  column. They can use `commit_tree` and `open_pull`.
-- The withdrawal of data. The `withdraw/` action goes away with the
-  `submissions/` folders. To take rows out, a curator opens a normal pull
-  request.
+  column. They can use `propose`.
 
 ## 7. The public API
 
 ### The modules
 
-| Module               | Extra      | New or changed | Job                                        |
-| -------------------- | ---------- | -------------- | ------------------------------------------ |
-| `account.py`         | none       | New            | The types that the other modules share     |
-| `testing_accounts.py` | none      | New            | `FakeDirectory` and `FakePermissions`      |
-| `keycloak.py`        | `keycloak` | New            | The token, and the users in Keycloak       |
-| `roles.py`           | none       | New            | The role of an account                     |
-| `academic.py`        | `keycloak` | New            | Is this address academic?                  |
-| `admin.py`           | none       | New            | The routes of the account and admin pages  |
-| `curation.py`        | none       | New            | The routes of the review page              |
-| `sinks.py`           | none       | Changed        | Several tables, and the edit               |
-| `contributions.py`   | none       | Changed        | Read one contribution back                 |
-| `tables.py`          | none       | Changed        | `added_rows`                               |
-| `repo.py`, `github.py`, `testing.py` | `github` for `github.py` | Changed | Four new reads        |
-| `pipeline.py`, `api.py` | none    | Changed        | The edit, and the access                   |
-| `drafts.py`          | none       | Same           | The draft pattern does not change          |
+| Module               | Extra      | Release | Job                                        |
+| -------------------- | ---------- | ------- | ------------------------------------------ |
+| `prepare.py`         | none       | 0.10.0, new | `Base`, `Taken`, `Changes`, `merge_tables` |
+| `refresh.py`         | none, `github` for the command | 0.10.0, new | The refresh of the open contributions |
+| `ids.py`             | none, `github` for the command | 0.10.0, new | A number that is used twice |
+| `caps.py`            | none       | 0.10.0, new | The size of a CSV, of a photo, of the list of issues |
+| `curation.py`        | none       | 0.10.0, new | The routes of the review page          |
+| `ingest.py`          | none       | 0.10.0, changed | `Plan` without a checkout          |
+| `sinks.py`           | none       | 0.10.0, changed | `prepare`, the edit, `propose`     |
+| `tables.py`          | none       | 0.10.0, changed | `header_rows`, `added_rows`, `merge_table` |
+| `contributions.py`, `trailers.py` | none | 0.10.0, changed | Read one contribution, the owner |
+| `repo.py`, `github.py`, `testing.py` | `github` for `github.py` | 0.10.0, changed | More reads, and the merge commit |
+| `pipeline.py`, `api.py`, `bundle.py` | none | 0.10.0, changed | `Person`, the edit, the kept files |
+| `lfs.py`             | `github`   | 0.10.0, changed | Read an object                     |
+| `account.py`, `testing_accounts.py` | none | After the test, new | The types of the accounts, and the fakes |
+| `keycloak.py`        | `keycloak` | After the test, new | The users of `enacit4r-auth` as `Account` |
+| `roles.py`, `admin.py` | none     | After the test, new | The role of an account, and its routes |
+| `academic.py`        | `keycloak` | After the test, new | Is this address academic?          |
+| `drafts.py`          | none       | Same    | The draft pattern does not change          |
 
-### Wire a project
+### Wire a project in 0.10.0
 
 ```python
-from fastapi import FastAPI
+from fastapi import Depends, FastAPI
 
-from enacit4r_contrib import Pipeline, TableMerge, contribution_router
-from enacit4r_contrib.academic import is_academic
-from enacit4r_contrib.admin import account_router, admin_router
+from enacit4r_contrib import Person, Pipeline, TableMerge, contribution_router
 from enacit4r_contrib.curation import curation_router
 from enacit4r_contrib.github import GitHubRepo
-from enacit4r_contrib.keycloak import KeycloakAccounts
-from enacit4r_contrib.roles import Roles
 from enacit4r_contrib.sinks import GitHubPRSink
 
 repo = GitHubRepo(
@@ -450,6 +936,574 @@ repo = GitHubRepo(
     private_key=private_key,
     installation_id=installation_id,
 )
+tables = [TableMerge("data/db.csv", id_column="N_id", header_rows=4)]
+sink = GitHubPRSink(repo, base="main", tables=tables, prepare=prepare, lfs=lfs)
+
+
+async def identity(user=Depends(my_sign_in)) -> Person | None:
+    if user is None:
+        return None
+    return Person(user.id, user.name, user.verified_email, curator=user.is_curator)
+
+
+app = FastAPI()
+app.include_router(
+    contribution_router(
+        Pipeline(validate, sink),
+        allow=["*.csv", "07_fig_setup/*.jpg"],
+        identity=identity,
+        background=True,
+    )
+)
+app.include_router(
+    curation_router(repo, tables, base="main", identity=identity, lfs=lfs)
+)
+```
+
+`prepare` and `identity` are optional. Use `background=True` when a project
+sends photos, because `submit` can take minutes.
+
+### `repo.py`
+
+```python
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Protocol
+
+
+@dataclass(frozen=True)
+class Blob:
+    """A file that the repository already has. Nothing is sent again."""
+
+    sha: str
+
+
+Source = bytes | Path | Blob
+
+
+class Repo(Protocol):
+    """Only what is new or changed. The reads that were optional in 0.9.0
+    (`open_pulls`, `get_pull`, `pull_commits`, `pull_comments`) are now part of
+    the protocol."""
+
+    async def head(self, branch: str) -> str: ...
+
+    async def merge_base(self, base: str, head: str) -> str:
+        """The last commit that the two have in common."""
+
+    async def tree(self, ref: str) -> Mapping[str, str]:
+        """Each file path at `ref`, with its blob sha. Raise when GitHub cuts
+        the list."""
+
+    async def get_blob(self, sha: str) -> bytes: ...
+
+    async def create_branch_commit(
+        self,
+        branch: str,
+        base: str,
+        files: Mapping[str, Source],
+        message: str,
+        *,
+        deletions: Sequence[str] = (),
+        start: str | None = None,
+    ) -> str:
+        """start: the commit to build on. None is the head of `base`."""
+
+    async def merge_commit(
+        self,
+        branch: str,
+        head: str,
+        base_sha: str,
+        files: Mapping[str, Source],
+        message: str,
+        *,
+        deletions: Sequence[str] = (),
+    ) -> str:
+        """The tree of `base_sha` with `files`, and the parents `head` then
+        `base_sha`. Move `branch` without force. Raise `BranchMoved`."""
+
+    async def comment(self, number: int, body: str) -> None: ...
+```
+
+- `commit_on_branch` takes `Mapping[str, Source]` too.
+- `GitHubRepo` reads a `Path` just before it sends it, one at a time. Today
+  the sink reads all the files first. Send each tree request when it is
+  full, and don't keep all the batches.
+- The sink gives `start=base.sha`, so the commit is on the version that
+  `prepare` saw.
+
+### `prepare.py`
+
+```python
+from collections.abc import Awaitable, Callable, Mapping, Sequence
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Protocol
+
+from enacit4r_contrib.pipeline import Bundle
+from enacit4r_contrib.repo import Source
+from enacit4r_contrib.tables import AddedRows, TableMerge
+
+
+class Base(Protocol):
+    """The files of the base branch at one commit."""
+
+    sha: str
+    paths: Mapping[str, str]  # path -> blob sha
+
+    async def read(self, path: str) -> bytes:
+        """Raise FileNotFoundError."""
+
+
+@dataclass(frozen=True)
+class Taken:
+    """The ids in use. Each key `path` is the path of a table."""
+
+    base: Mapping[str, frozenset[str]]
+    open: Mapping[int, Mapping[str, AddedRows]]  # pull request -> path -> rows
+    own: Mapping[str, AddedRows] = field(default_factory=dict)  # on an edit
+
+    def ids(self, path: str) -> set[str]:
+        """All of them: base, open and own."""
+
+
+@dataclass(frozen=True)
+class Changes:
+    files: Mapping[str, Source]
+    deletions: Sequence[str] = ()
+    notes: Sequence[str] = ()
+
+
+Prepare = Callable[[Bundle, Base, Taken], Awaitable[Changes]]
+
+
+def merge_tables(tables: Sequence[TableMerge]) -> Prepare:
+    """The default: the rows at the end of the tables, the files as they are."""
+
+
+class FolderBase:
+    """A `Base` on a checkout, for tests. `sha` is empty."""
+
+    def __init__(self, folder: Path) -> None: ...
+
+    def write(self, changes: Changes) -> None: ...
+```
+
+`taken.own` leaves out a row with an id that the base or an older open
+contribution has. `prepare` runs in the event loop. If it needs a lot of
+CPU, it uses `asyncio.to_thread`.
+
+### `ingest.py`
+
+```python
+from enacit4r_contrib.ingest import RowChange
+from enacit4r_contrib.prepare import Base, Changes
+from enacit4r_contrib.repo import Source
+
+
+class Plan:
+    def append(self, path: str, rows: list[list[str]]) -> None: ...
+
+    def rewrite_rows(
+        self,
+        path: str,
+        change: RowChange,
+        *,
+        header_rows: int = 1,
+        expect_match: bool = True,
+    ) -> None: ...
+
+    def delete(self, path: str) -> None: ...
+
+    def create(self, path: str, content: Source) -> None: ...
+
+    def note(self, line: str) -> None: ...
+
+    async def changes(self, base: Base) -> Changes:
+        """Check all, then give the files. Raise `IngestError`."""
+```
+
+`IngestError`, `next_number`, `format_issue` and `rewrite_csv` do not change.
+`csv_lines` takes the old bytes in place of a path.
+
+### `tables.py`
+
+```python
+from collections.abc import Mapping
+from dataclasses import dataclass, field
+
+
+@dataclass(frozen=True)
+class TableMerge:
+    path: str
+    id_column: str = "id"
+    fill: str = ""
+    fixed: Mapping[str, str] = field(default_factory=dict)
+    header_rows: int = 1  # the names are in the last one
+
+
+@dataclass(frozen=True)
+class AddedRows:
+    header: list[str]  # the names of the columns
+    ids: list[str]  # one per row
+    rows: list[list[str]]
+    changed: list[str]  # ids of base rows that the head changes or removes
+
+
+class TableConflict(TableError):
+    """The two sides changed the same thing. `ids` is empty for the header."""
+
+    ids: list[str]
+
+
+def added_rows(head: bytes, base: bytes, table: TableMerge) -> AddedRows: ...
+
+
+def merge_table(old: bytes, head: bytes, new: bytes, table: TableMerge) -> bytes:
+    """`new` with the changes from `old` to `head`, by id. The rows of `new`
+    that do not change keep their bytes. Raise `TableConflict`."""
+```
+
+`rows` is a list of cells and not a dict, because a column name can appear
+twice. `read_table`, `merge_rows`, `table_ids` and `duplicate_id_issues` get
+`header_rows=1`.
+
+### `pipeline.py` and `bundle.py`
+
+```python
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass, field
+
+from enacit4r_contrib.caps import Caps
+from enacit4r_contrib.issues import Issue, Report
+from enacit4r_contrib.repo import Source
+
+
+@dataclass(frozen=True)
+class Person:
+    """Who sends the request. The project gives it."""
+
+    id: str  # stable, random, public. A value with "@" or a space is refused
+    name: str = ""
+    email: str = ""  # an address that the project verified
+    other_emails: Sequence[str] = ()  # verified too, only to find the owner
+    contributor: bool = True
+    curator: bool = False
+    fields: Mapping[str, str] = field(default_factory=dict)
+
+
+@dataclass(frozen=True)
+class Receipt:
+    id: str
+    url: str
+    number: int | None = None  # new: the pull request
+    head_sha: str = ""  # new: give it back to the next edit
+
+
+class Refused(Exception):
+    """The sink can't take this bundle. The router answers 422."""
+
+    issues: list[Issue]
+
+
+class NotAllowed(Exception):
+    """Not the owner and not a curator. The router answers 403."""
+
+
+class Pipeline:
+    def __init__(
+        self,
+        validate: Validator,
+        sink: Sink,
+        *,
+        max_open: int = 25,
+        max_open_per_person: int = 5,
+        caps: Caps | None = Caps(),
+    ) -> None: ...
+
+    async def submit(
+        self,
+        bundle: Bundle,
+        contributor: Contributor,
+        intake: Sequence[Issue] = (),
+        *,
+        person: Person | None = None,
+    ) -> tuple[Report, Receipt | None]: ...
+
+    async def update(
+        self,
+        number: int,
+        head_sha: str,
+        bundle: Bundle,
+        person: Person,
+        intake: Sequence[Issue] = (),
+        *,
+        keep: Mapping[str, str] | None = None,
+    ) -> tuple[Report, Receipt | None]:
+        """The edit of section 5. `max_open` does not count here. Raise
+        `NotAContribution`, `NotAllowed`, `BranchMoved` or `Refused`, and
+        TypeError when the sink has no `update`, like `DraftSink`."""
+
+
+def source(bundle: Bundle, path: str) -> Source:
+    """In `bundle.py`. The bytes of a dict bundle, the `Path` of a
+    `FileBundle`, or the `Blob` of a kept file."""
+```
+
+`FileBundle` gets `keep(path, data, blob)`: it writes the git content on the
+disk for the validator, and remembers the `Blob`. `BranchMoved` gets
+`reason` and `head_sha`.
+
+`Pipeline` gives `person` to a sink only when there is one. So `DraftSink`
+and the sinks of the projects still work when there is no `identity`. With
+an `identity`, a custom sink must accept `person`, and `DraftSink` ignores
+it.
+
+### `sinks.py`
+
+```python
+from collections.abc import Awaitable, Callable, Mapping, Sequence
+from datetime import date
+
+from enacit4r_contrib.issues import Report
+from enacit4r_contrib.lfs import LfsStore
+from enacit4r_contrib.pipeline import Bundle, Contributor, Person, Receipt
+from enacit4r_contrib.prepare import Base, Changes, Prepare, Taken
+from enacit4r_contrib.repo import Contribution, Repo
+from enacit4r_contrib.tables import TableMerge
+
+
+class GitHubPRSink:
+    def __init__(
+        self,
+        repo: Repo,
+        *,
+        base: str,
+        tables: Sequence[TableMerge],
+        prepare: Prepare | None = None,
+        branch_prefix: str = "contrib/",
+        reviewers: Sequence[str] | Callable[[], Awaitable[Sequence[str]]] = (),
+        title: str = "Data contribution",
+        today: Callable[[], date] = date.today,
+        lfs: LfsStore | None = None,
+    ) -> None:
+        """tables: one at least, each with its own path.
+        prepare=None: `merge_tables(tables)`."""
+
+    async def submit(
+        self,
+        bundle: Bundle,
+        contributor: Contributor,
+        report: Report,
+        *,
+        person: Person | None = None,
+    ) -> Receipt: ...
+
+    async def contribution(self, number: int) -> Contribution:
+        """Raise `NotAContribution`."""
+
+    async def keep(
+        self, number: int, head_sha: str, bundle: Bundle, keep: Mapping[str, str]
+    ) -> None:
+        """Put the kept files of the branch in the bundle. Raise `Refused`."""
+
+    async def update(
+        self, number: int, head_sha: str, bundle: Bundle, person: Person, report: Report
+    ) -> Receipt:
+        """`Pipeline.update` makes sure that the person has the right."""
+
+    async def propose(
+        self,
+        branch: str,
+        make: Callable[[Base, Taken], Awaitable[Changes]],
+        *,
+        title: str,
+        body: str = "",
+    ) -> Receipt:
+        """A pull request that is not a contribution, like a withdrawal. Raise
+        ValueError when `branch` starts with `branch_prefix`."""
+
+    async def open_count(self, person_id: str | None = None) -> int: ...
+```
+
+`sinks.py` imports `LfsStore` only for the types, as today.
+
+### `contributions.py` and `curation.py`
+
+```python
+from collections.abc import Awaitable, Callable, Sequence
+from dataclasses import dataclass
+
+from fastapi import APIRouter
+
+from enacit4r_contrib.lfs import LfsStore
+from enacit4r_contrib.pipeline import Person
+from enacit4r_contrib.repo import Contribution, PullFile, Repo
+from enacit4r_contrib.tables import AddedRows, TableMerge
+
+
+class NotAContribution(Exception):
+    """Closed, from a fork, or with a branch that the library did not make."""
+
+
+@dataclass(frozen=True)
+class ContributionDetail:
+    contribution: Contribution
+    tables: dict[str, AddedRows]  # path -> rows, only the tables that changed
+    files: list[PullFile]  # the other files
+
+
+async def get_contribution(
+    repo: Repo, number: int, *, base: str, branch_prefix: str = "contrib/"
+) -> Contribution:
+    """One open contribution. Raise `NotAContribution`."""
+
+
+async def read_contribution(
+    repo: Repo,
+    number: int,
+    tables: Sequence[TableMerge],
+    *,
+    base: str,
+    branch_prefix: str = "contrib/",
+) -> ContributionDetail: ...
+
+
+def is_owner(contribution: Contribution, person: Person) -> bool:
+    """The `Submitter-id`, or the addresses when the contribution has no id."""
+
+
+def curation_router(
+    repo: Repo,
+    tables: Sequence[TableMerge],
+    *,
+    base: str,
+    identity: Callable[..., Awaitable[Person | None]],
+    branch_prefix: str = "contrib/",
+    list_seconds: float = 60,
+    lfs: LfsStore | None = None,
+) -> APIRouter:
+    """In `curation.py`."""
+```
+
+`Contribution` gets `submitter_id: str = ""`. `open_contributions` keeps its
+signature, and now leaves out a pull request from a fork.
+
+| Route                                      | Who              | What it gives                                  |
+| ------------------------------------------ | ---------------- | ---------------------------------------------- |
+| `GET /contributions`                       | `curator`        | The open contributions, newest first, kept for 60 seconds. `?fresh=true` skips the cache |
+| `GET /contributions/{number}`              | Owner, `curator` | The `ContributionDetail`, `head_sha` and `mine` |
+| `GET /contributions/{number}/files/{path}` | Owner, `curator` | One file that the pull request adds, read from LFS if necessary. Any other path gives 404 |
+
+A visitor gets 401, and a person without the right gets 403. The detail is
+kept for 10 minutes, with the head sha as key, so a new commit makes a new
+entry. Use `{number:int}` in the paths. Then `/contributions/jobs/{job}` of
+`contribution_router` still works.
+
+`LfsStore` gets one method, `download(pointer: bytes) -> AsyncIterator[bytes]`.
+
+### `contribution_router`
+
+No new argument. `identity` now gives a `Person`, and it adds one route:
+
+- `POST /contributions`: the name, the address and `fields` of the `Person`
+  replace the ones of the form. With `identity`, a visitor gets 401.
+- `PUT /contributions/{number}`: the edit. It takes `files`, `head_sha` and
+  `keep`, and no field for the contributor. It answers 200 with the report,
+  `id`, `url`, `number` and `head_sha`. With `background=True`, it answers
+  202 and a job, as `POST` does. Then the answers of the table below are the
+  `status` of the job.
+- `POST /validate` stays open to each visitor.
+
+| Answer of `PUT` | When                                                    |
+| --------------- | ------------------------------------------------------- |
+| 401             | No sign-in                                              |
+| 403             | Not the owner and not a curator, or not a contributor   |
+| 404             | `NotAContribution`                                      |
+| 409             | `BranchMoved`, with `reason` and `head_sha`             |
+| 422             | The report has errors, or `Refused`                     |
+| 429             | The rate limit, the same as `POST`                      |
+| 502             | GitHub or the LFS server failed                         |
+
+`POST /contributions` also answers 422 for `Refused`. In 0.9.0, a duplicate
+id that only the sink saw was a 502.
+
+### `refresh.py`, `ids.py` and `caps.py`
+
+```python
+from collections.abc import Sequence
+from dataclasses import dataclass
+from typing import Literal
+
+from enacit4r_contrib.issues import Issue
+from enacit4r_contrib.pipeline import Bundle
+from enacit4r_contrib.repo import Repo
+from enacit4r_contrib.tables import TableMerge
+
+
+@dataclass(frozen=True)
+class Refreshed:
+    number: int
+    outcome: Literal["current", "refreshed", "conflict", "moved"]
+    head_sha: str
+    issues: Sequence[Issue] = ()
+
+
+async def refresh_all(
+    repo: Repo,
+    tables: Sequence[TableMerge],
+    *,
+    base: str,
+    prefixes: Sequence[str] = ("contrib/", "withdraw/"),
+) -> list[Refreshed]:
+    """In `refresh.py`. One after the other."""
+
+
+async def used_twice(
+    repo: Repo, number: int, tables: Sequence[TableMerge], *, base: str
+) -> list[Issue]:
+    """In `ids.py`. The ids of this pull request that the base branch or an
+    older open contribution has."""
+
+
+@dataclass(frozen=True)
+class Caps:
+    csv_bytes: int = 16 * 2**20
+    csv_cells: int = 1_000_000
+    photo_pixels: int = 50_000_000
+    issues_per_file: int = 1000
+    issues: int = 10_000
+
+
+def check_caps(bundle: Bundle, caps: Caps) -> list[Issue]: ...
+
+
+def cut_issues(issues: Sequence[Issue], caps: Caps) -> list[Issue]: ...
+```
+
+`caps.py` imports `Bundle` only for the types, because `pipeline.py` imports
+`caps.py`.
+
+The two actions, `refresh/` and `check-ids/`, are composite. They run
+`python -m enacit4r_contrib.refresh` and `python -m enacit4r_contrib.ids`
+with `uv`, from the version of the library that the workflow names. They
+need no checkout of the data repository. `check-ids` runs on `pull_request`
+with the default token, which only reads.
+
+The list of tables is in two places, the backend and the workflow. The two
+must be the same.
+
+### Wire the accounts, after the Keycloak test
+
+The routers do not change. `Roles.person` gives the `Person`:
+
+```python
+from enacit4r_contrib.academic import is_academic
+from enacit4r_contrib.admin import account_router, admin_router
+from enacit4r_contrib.keycloak import KeycloakAccounts
+from enacit4r_contrib.roles import Roles
+
 accounts = KeycloakAccounts(
     "https://enac-it-sso2.epfl.ch",
     "external",
@@ -458,25 +1512,17 @@ accounts = KeycloakAccounts(
     clients=["my-app-ui"],
 )
 roles = Roles(accounts.account, accounts, permissions=repo, is_academic=is_academic)
-tables = [TableMerge("walls/walls.csv"), TableMerge("tests/tests.csv")]
-sink = GitHubPRSink(repo, base="main", tables=tables, reviewers="admins")
 
-app = FastAPI()
 app.include_router(account_router(roles, accounts))
 app.include_router(admin_router(roles, accounts), prefix="/admin")
-app.include_router(
-    contribution_router(
-        Pipeline(validate, sink),
-        allow=["walls/*.csv", "tests/**/*.csv"],
-        access=roles.current,
-    )
-)
-app.include_router(curation_router(repo, tables, base="main", access=roles.current))
+app.include_router(contribution_router(pipeline, allow=allow, identity=roles.person))
+app.include_router(curation_router(repo, tables, base="main", identity=roles.person))
 ```
 
 ### `account.py`, the shared types
 
-This is the full source of the file. The three branches use it as it is.
+After the Keycloak test. This is the full source of the file. The branches
+use it as it is.
 
 ```python
 """The types that the sign-in, the roles and the routers share.
@@ -539,6 +1585,7 @@ class Access:
     grants: tuple[Grant, ...] = ()  # also filled for a blocked account
     github_login: str | None = None
     github_permission: str | None = None
+    stale: bool = False  # GitHub or Keycloak did not answer: an old value
 
     def at_least(self, minimum: Role) -> bool:
         if self.role is None:
@@ -602,7 +1649,7 @@ class Permissions(Protocol):
 
 ### `testing_accounts.py`, the fakes
 
-This is the full source too. The tests of the three branches use it.
+This is the full source too. The tests of the branches use it.
 
 ```python
 """In-memory `Directory` and `Permissions`, for your own tests."""
@@ -736,18 +1783,20 @@ class KeycloakAccounts:
 
 It also has each method of `Directory`. Points for the builder:
 
-- Make the clients with `KeycloakService` and `KeycloakAdminService` of
-  `enacit4r-auth`, then use `keycloak_openid` and `kc_admin` directly. The
-  methods of `KeycloakAdminService` fail for a user with no name.
-- python-keycloak has an async version of each call (`a_get_users`,
-  `a_assign_client_role`, `a_get_user_social_logins`,
-  `a_send_update_account`). Use these. The others block the event loop.
-- Give the key to `decode_token(token, key=...)`. Read the key again when a
-  signature is wrong, once a minute at most.
-- `members()` makes one call per role (`a_get_client_role_members`), not one
-  per user. Read all the pages: without `max`, Keycloak can cut the list.
+- Each call to Keycloak goes through `KeycloakService` and
+  `KeycloakAdminService` of `enacit4r-auth` 0.9.0 (see section 2). Don't
+  import `keycloak` here. If a call is missing, add it in `enacit4r-auth`.
+- `set_role` removes the two other app roles. `invite` reads the current role
+  first, and never lowers it. These two rules are here, not in
+  `enacit4r-auth`.
 - The five client roles must exist. If one is missing, raise an error with
   its name at the first call.
+
+For the builder of `enacit4r-auth`, the async calls of python-keycloak are
+`a_get_client_role_members`, `a_get_user_social_logins`,
+`a_assign_client_role`, `a_delete_client_roles_of_user`, `a_create_user` and
+`a_send_update_account`. `decode_token` takes the public key in `key`. Read
+all the pages of the members: without `max`, Keycloak can cut the list.
 
 ### `roles.py` and `academic.py`
 
@@ -756,6 +1805,7 @@ import time
 from collections.abc import Awaitable, Callable, Sequence
 
 from enacit4r_contrib.account import Access, Account, Directory, Permissions, Role
+from enacit4r_contrib.pipeline import Person
 
 
 def resolve(
@@ -771,6 +1821,11 @@ def resolve(
 class Roles:
     current: Callable[..., Awaitable[Access | None]]
     """A FastAPI dependency: the access of the person, None with no sign-in."""
+
+    person: Callable[..., Awaitable[Person | None]]
+    """The `identity` of the routers. `id` is the Keycloak id, `email` is the
+    verified address, and `curator` means curator or more. `contributor` needs
+    the role and a verified address. A blocked account gets 403 `blocked`."""
 
     def __init__(
         self,
@@ -830,14 +1885,16 @@ def admin_router(roles: Roles, directory: Directory) -> APIRouter: ...
 
 | Route                             | Who       | What it does                                          |
 | --------------------------------- | --------- | ----------------------------------------------------- |
-| `GET /account`                    | Signed in | The access of the person. Writes the join if necessary. `?fresh=true` skips the cache. A blocked person gets 200 and `role: null`, and no join |
+| `GET /account`                    | Signed in | The access of the person. `?fresh=true` skips the cache. A blocked person gets 200 and `role: null` |
+| `POST /account`                   | Signed in | The join. Gives the same answer. A blocked person does not join |
 | `GET /admin/accounts`             | `admin`   | The access of each member                             |
 | `PATCH /admin/accounts/{id}`      | `admin`   | `{"app_role": "curator"}`, `{"app_role": null}`, `{"blocked": true}`. Gives the new access |
 | `POST /admin/invitations`         | `admin`   | `{"email": ..., "role": ...}`. Gives `{"mailed": true}` |
 
 `PATCH` answers 403 `cannot_change_self` on the row of the admin, and 404
-for an account that is not a member. `PATCH` and `POST` call
-`roles.access(admin, fresh=True)` first. An access in JSON:
+for an account that is not a member. `PATCH` and `POST /admin/invitations`
+call `roles.access(admin, fresh=True)` first. If the result is `stale`, they
+answer 503. An access in JSON:
 
 ```json
 {
@@ -853,251 +1910,55 @@ for an account that is not a member. `PATCH` and `POST` call
     { "source": "github", "role": "admin", "detail": "admin" }
   ],
   "github_login": "ada",
-  "github_permission": "admin"
+  "github_permission": "admin",
+  "stale": false
 }
 ```
 
-### `tables.py` and `repo.py`
-
-```python
-from collections.abc import Mapping
-from dataclasses import dataclass
-
-
-@dataclass(frozen=True)
-class AddedRows:
-    header: list[str]
-    rows: list[dict[str, str]]  # column -> cell, in the order of the table
-    changed: list[str]  # ids of base rows that the head changes or removes
-
-
-def added_rows(head: bytes, base: bytes, *, id_column: str = "id") -> AddedRows:
-    """The rows of `head` with an id that `base` does not have. Compare the
-    cells by column name, so the order of the columns does not count."""
-
-
-class RepoReads:
-    """The new reads of `GitHubRepo` and `FakeRepo`, with `login_of` and
-    `collaborators` of `Permissions`."""
-
-    async def merge_base(self, base: str, head: str) -> str:
-        """The commit where `head` started from the branch `base`."""
-
-    async def tree(self, ref: str) -> Mapping[str, str]:
-        """Each file path at `ref`, with its blob sha."""
-```
-
-`RepoReads` is only for this note. The two methods go in the `Repo`
-protocol, because the sink needs them. `TableMerge`, `merge_rows`,
-`table_ids` and `duplicate_id_issues` do not change.
-
-`Permissions` moves to `account.py`. `repo.py` imports it from there, so
-the old import still works. `FakeRepo` gets one more field:
+`Permissions` moves from `repo.py` to `account.py`. `repo.py` imports it from
+there, so the old import still works. `FakeRepo` gets one more field:
 `logins: dict[str, str]`, from a GitHub number to a login.
 
-### `sinks.py` and `pipeline.py`
-
-```python
-from collections.abc import Callable, Sequence
-from dataclasses import dataclass
-from datetime import date
-from typing import Literal
-
-from enacit4r_contrib.account import Account
-from enacit4r_contrib.issues import Issue, Report
-from enacit4r_contrib.lfs import LfsStore
-from enacit4r_contrib.pipeline import Bundle, Contributor, Sink, Validator
-from enacit4r_contrib.repo import Repo
-from enacit4r_contrib.tables import TableMerge
-
-
-@dataclass(frozen=True)
-class Receipt:
-    id: str
-    url: str
-    number: int | None = None  # new: the pull request
-    head_sha: str = ""  # new: give it back to the next edit
-
-
-class Refused(Exception):
-    """The sink can't take this bundle. The router answers 422."""
-
-    issues: list[Issue]
-
-
-class GitHubPRSink:
-    def __init__(
-        self,
-        repo: Repo,
-        *,
-        base: str,
-        tables: Sequence[TableMerge],
-        branch_prefix: str = "contrib/",
-        reviewers: Sequence[str] | Literal["admins"] = (),
-        title: str = "Data contribution",
-        today: Callable[[], date] = date.today,
-        lfs: LfsStore | None = None,
-    ) -> None:
-        """tables: one at least, each with its own path.
-        reviewers="admins": each admin of the data repository."""
-
-    async def submit(
-        self, bundle: Bundle, contributor: Contributor, report: Report
-    ) -> Receipt: ...
-
-    async def update(
-        self,
-        number: int,
-        head_sha: str,
-        bundle: Bundle,
-        editor: Account,
-        report: Report,
-    ) -> Receipt:
-        """Raise `NotAContribution`, `BranchMoved` or `Refused`. The caller
-        makes sure that the editor has the right to edit."""
-
-    async def open_count(self) -> int: ...
-
-
-class Pipeline:
-    def __init__(
-        self, validate: Validator, sink: Sink, *, max_open: int = 25
-    ) -> None: ...
-
-    async def update(
-        self,
-        number: int,
-        head_sha: str,
-        bundle: Bundle,
-        editor: Account,
-        intake: Sequence[Issue] = (),
-    ) -> tuple[Report, Receipt | None]:
-        """Validate, then `sink.update`. `max_open` does not count here. Raise
-        TypeError when the sink has no `update`, like `DraftSink`."""
-```
-
-`Receipt`, `Refused` and `Pipeline` are in `pipeline.py`. `Pipeline.check`
-and `Pipeline.submit` do not change.
-
-### `contributions.py` and `curation.py`
-
-```python
-from collections.abc import Awaitable, Callable, Sequence
-from dataclasses import dataclass
-
-from fastapi import APIRouter
-
-from enacit4r_contrib.account import Access, Account
-from enacit4r_contrib.repo import Contribution, PullFile, Repo
-from enacit4r_contrib.tables import AddedRows, TableMerge
-
-
-class NotAContribution(Exception):
-    """Closed, from a fork, or with a branch that the library did not make."""
-
-
-@dataclass(frozen=True)
-class ContributionDetail:
-    contribution: Contribution
-    tables: dict[str, AddedRows]  # path -> rows, only the tables that changed
-    files: list[PullFile]  # the other files
-
-
-async def get_contribution(
-    repo: Repo, number: int, *, base: str, branch_prefix: str = "contrib/"
-) -> Contribution:
-    """One open contribution. Raise `NotAContribution`."""
-
-
-async def read_contribution(
-    repo: Repo,
-    number: int,
-    tables: Sequence[TableMerge],
-    *,
-    base: str,
-    branch_prefix: str = "contrib/",
-) -> ContributionDetail: ...
-
-
-def is_owner(contribution: Contribution, account: Account) -> bool:
-    """The verified address of the account is the one of `Submitted-by`."""
-
-
-def curation_router(
-    repo: Repo,
-    tables: Sequence[TableMerge],
-    *,
-    base: str,
-    access: Callable[..., Awaitable[Access | None]],
-    branch_prefix: str = "contrib/",
-    list_seconds: float = 60,
-) -> APIRouter:
-    """In `curation.py`. `access` is `Roles.current`."""
-```
-
-`open_contributions` keeps its signature. It now leaves out a pull request
-from a fork.
-
-| Route                                      | Who              | What it gives                                  |
-| ------------------------------------------ | ---------------- | ---------------------------------------------- |
-| `GET /contributions`                       | `curator`        | The open contributions, newest first, kept for 60 seconds. `?fresh=true` skips the cache |
-| `GET /contributions/{number}`              | Owner, `curator` | The `ContributionDetail`, `head_sha` and `mine` |
-| `GET /contributions/{number}/files/{path}` | Owner, `curator` | The bytes of one file that the pull request adds. Any other path gives 404 |
-
-The detail is kept for 10 minutes, with the head sha as key, so a new
-commit makes a new entry. Use `{number:int}` in the paths. Then
-`/contributions/jobs/{job}` of `contribution_router` still works.
-
-### `contribution_router`
-
-One new argument, `access`, a dependency that gives `Access | None`
-(`Roles.current`). Without it, the router works as in 0.9.0. With it:
-
-- `POST /contributions` needs `contributor` and a verified address. The
-  name and the address of the account replace the ones of the form. A
-  project can't give `access` and `identity` together.
-- `PUT /contributions/{number}` edits. It takes the same `files` and one
-  field `head_sha`, and no field for the contributor. It answers 200 with
-  the report, `id`, `url`, `number` and `head_sha`. With `background=True`,
-  it answers 202 and a job, as `POST` does.
-- `POST /validate` stays open to each visitor.
-
-| Answer of `PUT` | When                                                    |
-| --------------- | ------------------------------------------------------- |
-| 401             | No sign-in                                              |
-| 403             | Blocked, not the owner and not a curator, or an address that is not verified |
-| 404             | `NotAContribution`                                      |
-| 409             | `BranchMoved`: the person must load the page again      |
-| 422             | The report has errors, or `Refused`                     |
-| 429             | The rate limit, the same as `POST`                      |
-| 502             | GitHub failed                                           |
-
-`POST /contributions` also answers 422 for `Refused`. In 0.9.0, a duplicate
-id that only the sink saw was a 502.
-
-### Breaking changes for a project on 0.9.0
+### Breaking changes from 0.9.0 to 0.10.0
 
 | Change                                                        | What to do                                                  |
 | ------------------------------------------------------------- | ----------------------------------------------------------- |
-| The `ingest/` and `withdraw/` actions and `ingest.py` are gone | Remove the workflows. Load the data from the merged tables, or stay on 0.9.0 |
-| `GitHubPRSink(folder=...)` and the `submissions/` mode are gone | Give `tables=[...]`                                         |
+| The actions `ingest/` and `withdraw/` are gone                | Remove the ingest workflow, and open a pull request in the withdraw one. Add "Refresh", and `check-ids` for a counter |
+| `GitHubPRSink(folder=...)` and the `submissions/` mode are gone | Give `tables=[...]`, and a `prepare` if necessary          |
 | `GitHubPRSink(table=t)`                                       | `tables=[t]`                                                |
+| `Plan` takes paths of the repository and writes nothing       | `return await plan.changes(base)`                           |
+| `Plan.apply`, `check` and `remove`, `read_folder` and `run` are gone | `FolderBase` for the tests. Write your own command line |
+| `csv_lines` takes bytes                                       | Give the content, not the path                              |
+| `identity` gives a `Person`, not a dict                       | Build a `Person`. The other values go in `fields`           |
+| With `identity`, a visitor can't send a contribution          | Leave `identity` out to let visitors send                   |
+| With `identity`, a custom sink gets `person`                  | Add `person=None` to its `submit`                           |
 | The sink refuses a file that exists on the base branch        | Give a new name to the file                                 |
-| `identity.github_reviewer` and `keycloak_github_login` are gone | `Roles.reviewer()`                                         |
-| A custom `Permissions` or `Repo` class                        | Add `login_of` and `collaborators`, or `merge_base` and `tree` |
+| A custom `Repo` class                                         | Add the new methods of `repo.py`                            |
 | `TableError` and `DuplicateIds` from `GitHubPRSink.submit`    | Catch `Refused`. `merge_rows` still raises them             |
+| `merge_rows` keeps the bytes of the old rows                  | Nothing. The BOM and the quotes stay                        |
+| The caps are on, and the limit of 5 per account               | `Pipeline(caps=None)` turns the caps off. `max_open_per_person` changes the limit |
 | `open_contributions` leaves out the forks                     | Nothing                                                     |
 
 An open pull request with a `submissions/` folder must be merged or closed
-before the upgrade. Projects with the draft pattern change nothing, except
-the `reviewer` if it was `github_reviewer`.
+before the upgrade. The old actions still work with their old tag.
+
+### Breaking changes from 0.10.0 to 1.0.0
+
+| Change                                                         | What to do                            |
+| -------------------------------------------------------------- | ------------------------------------- |
+| `identity.github_reviewer` and `keycloak_github_login` are gone | `Roles.reviewer()`                   |
+| A custom `Permissions` class                                   | Add `login_of` and `collaborators`    |
+| The `Submitter-id` is the Keycloak id, if you use the accounts | Merge or close the open contributions before |
+
+A project that keeps its own sign-in changes nothing else. It still gives
+its own `identity`.
 
 ### The extra `keycloak`
 
 ```toml
 [project.optional-dependencies]
 keycloak = [
-    "enacit4r-auth @ git+https://github.com/EPFL-ENAC/enacit4r-auth@0.8.0",
+    "enacit4r-auth @ git+https://github.com/EPFL-ENAC/enacit4r-auth@0.9.0",
     "pyswot>=0.6,<1",
 ]
 
@@ -1105,97 +1966,100 @@ keycloak = [
 allow-direct-references = true
 ```
 
-`enacit4r-auth` is not on PyPI, so the dependency is a git link. It resolves
-together with the `github` extra on Python 3.12 (tested on 2026-12-15). A
-project that also has `enacit4r-auth` must use the same tag.
+`enacit4r-auth` is not on PyPI, so the dependency is a git link. 0.9.0 does
+not exist yet (see section 2). With 0.8.0, it resolves together with the
+`github` extra on Python 3.12 (tested on 2026-12-15). A project that also has
+`enacit4r-auth` must use the same tag.
 
 ## Work split
 
-### The shared module
+Code is in `enacit4r_contrib/`, tests in `tests/`, docs in `docs/`.
 
-The shared types are in `enacit4r_contrib/account.py`.
-`feat/keycloak-accounts` creates it. Its first commit has only
-`account.py` and `testing_accounts.py`, copied from this note. The two
-other branches take this commit with `git cherry-pick` before they start.
-Then the three branches have the same files, and the merge has no conflict.
+### 0.10.0: `feat/pr-first`
 
-No branch changes these two files after. If a type is wrong, the branch
-stops and says it.
+One branch, and it needs no account module. Its first commit has the new
+types and signatures of section 7. In this commit, `caps.py` and `ids.py` do
+nothing yet: `check_caps` and `used_twice` give an empty list, and
+`cut_issues` gives the same list back. `Pipeline` already calls the two of
+`caps.py`. Push this commit early, so guilbep can start.
 
-### Who owns what
+| Who | Code | Tests | Docs |
+| --- | ---- | ----- | ---- |
+| `feat/pr-first` | `prepare.py`, `refresh.py`, `curation.py`, `ingest.py`, `sinks.py`, `tables.py`, `contributions.py`, `trailers.py`, `repo.py`, `github.py`, `testing.py`, `pipeline.py`, `api.py`, `bundle.py`, `lfs.py`, `drafts.py` (only `person`), `__init__.py`, the action `refresh/`. Removes `ingest/` and `withdraw/` | `test_prepare.py`, `test_refresh.py`, `test_curation.py`, `test_ingest_lib.py`, `test_sinks.py`, `test_tables.py`, `test_contributions.py`, `test_trailers.py`, `test_github.py`, `test_testing.py`, `test_pipeline.py`, `test_api.py`, `test_background.py`, `test_bundle.py`, `test_lfs.py`, `test_memory.py`, `test_drafts.py`. Removes `test_ingest_action.py`, `test_withdraw_action.py` | `prepare.md` and `refresh.md` (new), `sinks.md`, `tables.md`, `curation.md`, `http-api.md`, `github-app.md`, `testing.md`, `sign-in.md` (only `identity`), `validators.md`, `index.md`, `getting-started.md`, `zensical.toml`. Removes `ingest.md`, `withdraw.md` |
+| guilbep, a pull request on top of it | The body of `caps.py` and `ids.py`, the action `check-ids/` | `test_caps.py`, `test_ids.py`, `test_eesd.py` | `counters.md` (new, with its line in the nav), `contribution-pipelines.md` |
+| The release commit, after the two | The version in `pyproject.toml` and `uv.lock` | None | `CHANGELOG.md`, `README.md`, `CLAUDE.md`, the version in the examples of the docs |
+
+The points of guilbep:
+
+1. The caps of the Rust backend: `check_caps` and `cut_issues`.
+2. The numbers used twice: `used_twice` and the action `check-ids/`.
+3. `test_eesd.py`: a small copy of the two CSVs of eesd, with four header
+   rows and the names that appear twice, through `submit`, `update`, a
+   refresh and a withdrawal. If a signature does not fit, say it on the pull
+   request of `feat/pr-first`, and don't change the file.
+4. In the repositories of eesd: `prepare` and `withdraw` in `mmw-data`, the
+   validator that accepts a kept pointer, the workflows, and the backend
+   back to Python.
+
+The review also offers `prepare`, the open ids, `header_rows` and `Plan`.
+They stay in `feat/pr-first`, because they touch the same files as the edit
+and the refresh.
+
+Two docs pages are out of date. `feat/pr-first` fixes `validators.md` (the
+link to `contribution.py` is dead). guilbep fixes
+`contribution-pipelines.md` (the xlsx of eesd is gone).
+
+### After the Keycloak test: `feat/keycloak-accounts` and `feat/roles`
+
+The two branches wait. They start from `main` with 0.10.0.
+
+The shared types are in `account.py`. The first commit of
+`feat/keycloak-accounts` has only `account.py` and `testing_accounts.py`,
+copied from this note. `feat/roles` takes this commit with `git cherry-pick`
+before it starts. No branch changes these two files after. If a type is
+wrong, the branch stops and says it.
 
 | Branch                   | Code                                                                                   | Tests                                                       | Docs                                                             |
 | ------------------------ | -------------------------------------------------------------------------------------- | ----------------------------------------------------------- | ---------------------------------------------------------------- |
-| `feat/keycloak-accounts` | `account.py`, `testing_accounts.py`, `keycloak.py`, `pyproject.toml` (the extra, and the version 1.0.0), `uv.lock` | `test_account.py`, `test_testing_accounts.py`, `test_keycloak.py` | `sign-in.md`                                               |
-| `feat/roles`             | `roles.py`, `academic.py`, `admin.py`, removes `identity.py`                            | `test_roles.py`, `test_academic.py`, `test_admin.py`, removes `test_identity.py` | `roles.md` (new)                            |
-| `feat/pr-first`          | `sinks.py`, `tables.py`, `contributions.py`, `curation.py`, `repo.py`, `github.py`, `testing.py`, `pipeline.py`, `api.py`, `trailers.py`, `lfs.py`, removes `ingest.py`, `ingest/`, `withdraw/` | `test_sinks.py`, `test_tables.py`, `test_contributions.py`, `test_curation.py`, `test_github.py`, `test_testing.py`, `test_pipeline.py`, `test_api.py`, `test_background.py`, `test_trailers.py`, `test_lfs.py`, `test_memory.py`, removes `test_ingest_action.py`, `test_ingest_lib.py`, `test_withdraw_action.py` | `sinks.md`, `tables.md`, `curation.md`, `http-api.md`, `github-app.md`, `testing.md`, removes `ingest.md`, `withdraw.md` |
-| Wiring, after the merge of the three | `__init__.py` | `test_wiring.py`: the example of section 7 with the fakes   | `CHANGELOG.md`, `README.md`, `CLAUDE.md`, `zensical.toml`, `index.md`, `getting-started.md`, `drafts.md`, `adopt.md` |
+| `feat/keycloak-accounts` | `account.py`, `testing_accounts.py`, `keycloak.py`, `pyproject.toml` (the extra), `uv.lock` | `test_account.py`, `test_testing_accounts.py`, `test_keycloak.py` | `sign-in.md`                                         |
+| `feat/roles`             | `roles.py`, `academic.py`, `admin.py`, removes `identity.py`. `login_of` and `collaborators` in `repo.py`, `github.py` and `testing.py` | `test_roles.py`, `test_academic.py`, `test_admin.py`, `test_github.py`, `test_testing.py`, removes `test_identity.py` | `roles.md` (new) |
+| Wiring, after the merge of the two | `__init__.py`, the version                                                   | `test_wiring.py`: the full example with the fakes           | `CHANGELOG.md`, `README.md`, `CLAUDE.md`, `zensical.toml`, `index.md`, `getting-started.md`, `drafts.md`, `adopt.md`, `migrate-1.0.md` (new) |
 
-Code is in `enacit4r_contrib/`, tests in `tests/`, docs in `docs/`. The
-files that are in no list do not change: `drafts.py`, `bundle.py`,
-`issues.py` and their tests, and `docs/validators.md`.
-
-### What each branch takes from the others
-
-| Branch                   | Uses                                                                        | Does not wait for                              |
-| ------------------------ | --------------------------------------------------------------------------- | ---------------------------------------------- |
-| `feat/keycloak-accounts` | `Account`, `Identity`, `Directory`                                          | The roles. It never computes a role            |
-| `feat/roles`             | `Account`, `Directory`, `Permissions`, and the two fakes                    | Keycloak and GitHub. It adds no dependency: `pyswot` comes from the first branch |
-| `feat/pr-first`          | `Access`, `Account`, `Collaborator`. `access` is a dependency like any other | `roles.py`. Its tests give a function that returns an `Access` |
-
-`feat/roles` needs `pyswot` for its tests. Until the merge, it runs them
-with `uv run --with "pyswot>=0.6,<1" pytest` and skips `test_academic.py`
-when the package is missing (`pytest.importorskip`).
-
-### Before the wiring
-
-- `make docs-build` fails on `feat/pr-first`, because the nav and some pages
-  still link to `ingest.md` and `withdraw.md`. This is expected. The wiring
-  branch fixes it. `make test` and `make lint` must pass on each branch.
-- `feat/pr-first` must keep each name that `__init__.py` imports.
-- Merge in this order: `feat/keycloak-accounts`, `feat/roles`,
-  `feat/pr-first`, then the wiring.
+- `feat/keycloak-accounts` never computes a role.
+- `feat/roles` uses the two fakes, and needs no Keycloak and no GitHub. It
+  adds no dependency: `pyswot` comes from the first branch. Until the merge,
+  it runs its tests with `uv run --with "pyswot>=0.6,<1" pytest`, and skips
+  `test_academic.py` when the package is missing (`pytest.importorskip`).
+- Before the two branches, `enacit4r-auth` 0.9.0 must be out: the three fixes
+  and the functions of section 2. This is a pull request in the repository
+  of `enacit4r-auth`, and Yannick reviews it. `feat/roles` does not need it.
 
 ## Open questions
 
-Each question has the choice that this note makes. The builders use this
-choice until there is an answer.
+Each question has the choice of this note, and the answer of the review.
+The builders use the choice of this note until there is an answer.
 
 For Pierre:
 
-1. Is it fine to drop `ADMIN_EMAILS`? This note: yes.
-2. Can an app admin block an admin of the data repository? This note: yes,
-   because the block wins over each source. The other choice is to refuse
-   it in the app, and to change GitHub first.
-3. Is it fine that resslab-hub keeps its own table for the access requests?
-   This note: yes.
-4. If a person changes the address of the account, they lose their open
-   contributions. A trailer with the Keycloak id fixes this, but puts this
-   id in a public repository. This note: accept the loss, a curator can
-   still edit.
-5. eesd-modern-masonry-walls-db uses the `submissions/` mode, because its
-   main file is an xlsx. Does it stay on 0.9.0, or move to CSV tables? This
-   note: it stays on 0.9.0.
-6. Two open contributions on the same table conflict after the first merge.
-   Must the library make the merge commit for the curator? This note: not
-   in 1.0.
-7. The key cache, the `azp` test and the users with no name are problems of
-   `enacit4r-auth`. Do you want to fix them there after 1.0?
+| Question | This note | The review |
+| -------- | --------- | ---------- |
+| 1. Is it fine to drop `ADMIN_EMAILS`? | Yes | Yes |
+| 2. Can an app admin block an admin of the data repository? | Yes, because the block wins over each source | Yes. The block only acts in the app, and another admin removes it |
+| 3. Does resslab-hub keep its own table for the access requests? | Yes | Yes |
+| 4. [resslab-hub-gap.md](resslab-hub-gap.md) says "EPFL owns both". Can the lab or the TTO write a yes? The link goes on that page (no link yet) | Ask for it before someone copies code of resslab-hub | Get it, because this is a legal statement |
 
 For OPS:
 
-1. Which version of Keycloak runs on `enac-it-sso2.epfl.ch`?
-2. Are "Verify email" on, "Trust email" off and the sync mode not `force`?
-   AREMA shares the `realm`, so a change touches its users too.
-3. Can you add ORCID, and which ORCID record owns the client? A lab or a
-   team record is better than a personal one.
-4. Can fine-grained admin permissions limit the service account of a project
-   to its own client roles?
-5. How long does an access token live on `external`? This is how long a
-   block takes to work.
-6. Can each user link an account, and see the "Linked accounts" page?
-7. Is an extension for the e-mail code possible later?
-8. Can EPFL people sign in to `external` with their EPFL account (Entra ID)?
+| Question | The review |
+| -------- | ---------- |
+| 1. Which version of Keycloak runs on `enac-it-sso2.epfl.ch`? | Test it first |
+| 2. Are "Verify email" on, "Trust email" off and the sync mode not `force`? AREMA shares the `realm`, so a change touches its users too | Test it first. OPS can say no, because AREMA and platyp use the `realm` |
+| 3. Can you add ORCID, and which ORCID record owns the client? A lab or a team record is better than a personal one | Test it first |
+| 4. Can fine-grained admin permissions limit the service account of a project to its own client roles? | Keep the question. One stolen secret can change each account |
+| 5. How long does an access token live on `external`? | Write the longest delay of a block in the docs |
+| 6. Can each user link an account, and see the "Linked accounts" page? | Test it first |
+| 7. Is an extension for the e-mail code possible later? | No answer |
+| 8. Can EPFL people sign in to `external` with their EPFL account (Entra ID)? | No answer |
 
 ## Sources
 
@@ -1212,7 +2076,18 @@ For OPS:
 - ORCID: [discovery document](https://orcid.org/.well-known/openid-configuration),
   [OpenID Connect guide](https://github.com/ORCID/ORCID-Source/blob/main/orcid-web/ORCID_AUTH_WITH_OPENID_CONNECT.md).
 - GitHub: [get a user by id](https://docs.github.com/en/rest/users/users#get-a-user-using-their-id),
-  [collaborators](https://docs.github.com/en/rest/collaborators/collaborators).
+  [collaborators](https://docs.github.com/en/rest/collaborators/collaborators),
+  [git trees](https://docs.github.com/en/rest/git/trees),
+  [rate limits](https://docs.github.com/en/rest/using-the-rest-api/rate-limits-for-the-rest-api),
+  [start a workflow from a workflow](https://docs.github.com/en/actions/how-tos/write-workflows/choose-when-workflows-run/trigger-a-workflow),
+  [rules of a branch](https://docs.github.com/en/repositories/configuring-branches-and-merges-in-your-repository/managing-rulesets/available-rules-for-rulesets),
+  [create-github-app-token](https://github.com/actions/create-github-app-token).
+- Git LFS: [batch API](https://github.com/git-lfs/git-lfs/blob/main/docs/api/batch.md).
+- eesd: [the data repository](https://github.com/EPFL-ENAC/eesd-modern-masonry-walls-data)
+  with `mmw-data`, and [the site](https://github.com/EPFL-ENAC/eesd-modern-masonry-walls-db)
+  with the Rust backend and its caps.
+- This project: [issue #13](https://github.com/EPFL-ENAC/enacit4r-contrib/issues/13)
+  and the [review of guilbep](https://github.com/EPFL-ENAC/enacit4r-contrib/pull/15).
 - EPFL: [enacit4r-auth 0.8.0](https://github.com/EPFL-ENAC/enacit4r-auth/tree/0.8.0),
   the docs and the code of resslab-hub and AREMA, and the wiki page
   "Keycloak SSO - EPFL login". The wiki names only the realms `EPFL` and
