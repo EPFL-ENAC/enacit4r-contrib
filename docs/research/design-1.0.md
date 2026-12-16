@@ -16,8 +16,8 @@ this. AREMA wrote the users and the roles with Keycloak. The library takes
 the good parts of both.
 
 This is the second version of the note, after the
-[review of guilbep](https://github.com/EPFL-ENAC/enacit4r-contrib/pull/15)
-and the decisions of Pierre.
+[review of guilbep](https://github.com/EPFL-ENAC/enacit4r-contrib/pull/15),
+two ideas of Yannick Marcon and the decisions of Pierre.
 
 ## The releases
 
@@ -75,8 +75,8 @@ says "not sure" or "not tested". The links are in [Sources](#sources).
 ## The git host
 
 Decided: the git host can change. 0.10.0 ships only the GitHub classes, but
-the library must work with GitLab one day. The team already has a group on
-`gitlab.epfl.ch`.
+the library must work with GitLab one day. This need comes from Yannick
+Marcon. The team already has a group on `gitlab.epfl.ch`.
 
 Recommendation: only `github.py` knows GitHub. All the other modules use the
 protocols `Repo` and `Permissions`. `lfs.py` follows the Git LFS
@@ -2339,7 +2339,7 @@ Nothing to build now. This section only makes sure that it stays possible.
 
 In Datalakes, experts look at the data online and report a problem. The
 report is an issue in the data repository. Later, a pull request fixes the
-data.
+data. This idea comes from Yannick Marcon.
 
 How it plugs in:
 
