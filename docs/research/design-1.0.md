@@ -27,6 +27,9 @@ and the decisions of Pierre.
 | The next one | The accounts and the roles | A Keycloak client too | After the [Keycloak test](#the-keycloak-test) |
 | 1.0.0   | The same code, with a stable API | The same | When resslab-hub and eesd both run it in production |
 
+The three ship only the GitHub classes. The code stays ready for another git
+host, see [The git host](#the-git-host).
+
 Two projects test 0.10.0:
 
 - resslab-hub. The contributor gives the ids. One contribution adds rows to
@@ -36,8 +39,8 @@ Two projects test 0.10.0:
   master copy. The ids are a counter, the photos get a new name, and the
   main CSV has four header rows.
 
-To build 0.10.0, read sections 5, 6 and 7, then the work split. Sections 1
-to 4 are for after the Keycloak test.
+To build 0.10.0, read the git host, sections 5, 6 and 7, then the work
+split. Sections 1 to 4 are for after the Keycloak test.
 
 ## Overview
 
@@ -68,6 +71,99 @@ The facts about Keycloak come from the docs and the source of version
 26.8.2, read on 2026-12-15. The version that runs on
 `enac-it-sso2.epfl.ch` is not known. When a fact is not proved, the text
 says "not sure" or "not tested". The links are in [Sources](#sources).
+
+## The git host
+
+Decided: the git host can change. 0.10.0 ships only the GitHub classes, but
+the library must work with GitLab one day. The team already has a group on
+`gitlab.epfl.ch`.
+
+Recommendation: only `github.py` knows GitHub. All the other modules use the
+protocols `Repo` and `Permissions`. `lfs.py` follows the Git LFS
+specification, so it works with each LFS server.
+
+In this note, "pull request" is also the merge request of GitLab.
+
+### Each place that knows GitHub
+
+| Place | What goes in the protocol | What stays in the GitHub class or file |
+| ----- | ------------------------- | -------------------------------------- |
+| The merge commit of the refresh | `Repo.merge_commit`. It says the result: two parents, the tree of the base with these files, and `BranchMoved` | The Git Data API |
+| The read from the merge base | `merge_base`, `tree`, `get_blob` | The compare call, the limit of the list of files |
+| The commits of `submit` and of the edit | `create_branch_commit`, `commit_on_branch`, `BranchExists`, `BranchMoved` | The tree requests of 2 MiB, one request per binary file, the 422 |
+| The pull requests | `PullInfo`, with `fork` in place of a compare of names | The states, the pages, the logins |
+| The permission that gives a role | `Permissions.user` and `HostUser.role`, which is already `admin`, `curator` or None | The words `write`, `maintain`, `admin`, and what each one gives |
+| The linked login | `Permissions.host`, the alias in Keycloak, and the number of the account | `GET /user/{account_id}` |
+| The token | Nothing. The project gives it when it builds the class | The App, or a token |
+| The action of the refresh | The command `python -m enacit4r_contrib.refresh` | `refresh/action.yml`, the workflow, the App token |
+| The CI job for the ids | The command `python -m enacit4r_contrib.ids` | `check-ids/action.yml`, the number of the pull request |
+| Git LFS | `LfsStore(url, credentials, patterns)`, as today | Nothing. The project gives the URL of the server |
+| The names | `PullRequestSink` in place of `GitHubPRSink`. The role source is `host`, and the JSON has `host_login` and `host_permission` | `GitHubRepo`, and the extra `github` |
+
+`identity.py` also names GitHub. Only the draft pattern uses it, and it goes
+away with the roles. Until then, nobody adds something to it.
+
+When a project changes its host, it changes one object in its Python code:
+`GitHubRepo(...)` becomes `GitLabRepo(...)`. Outside of the code, it also
+changes the CI file that runs the two commands, the provider in Keycloak, and
+the URL of LFS if the host is the LFS server. The open contributions do not
+move, so it merges or closes them before.
+
+### What a GitLab class must do
+
+Nobody builds it now. This table is only to make sure that the protocol
+fits. The facts come from the docs and the source of GitLab, read on
+2026-12-16. Nobody called a real GitLab. The paths start with
+`/projects/:id`.
+
+| Method | What GitLab has | Sure? |
+| ------ | --------------- | ----- |
+| `head` | `GET /repository/branches/:branch` | Yes |
+| `merge_base` | `GET /repository/merge_base` with two `refs[]` | Yes |
+| `tree` | `GET /repository/tree?recursive=true`, with the blob sha of each file. 100 files per page at most, so 5,000 files are 50 requests | Yes |
+| `get_file`, `get_blob` | `GET /repository/files/:path/raw` and `GET /repository/blobs/:sha/raw` | Yes |
+| `create_branch_commit`, `commit_on_branch` | `POST /repository/commits` makes one commit with many files, but it does not fit. See below. Use `git push` | Not tested on GitLab |
+| `merge_commit` | No call of the API makes a commit with two parents. Use `git push` | Not tested on GitLab |
+| `delete_branch` | `DELETE /repository/branches/:branch` | Yes |
+| `open_pull`, `get_pull`, `open_pulls`, `update_pull_body` | The merge requests API. The number is `iid`. It is a fork when `source_project_id` and `target_project_id` are different | Yes |
+| `pull_commits` | `GET /merge_requests/:iid/commits`. The example in the docs has the newest first, so the class must turn the list | Not sure of the order |
+| `pull_files` | `GET /merge_requests/:iid/diffs`, without the blob sha. Read it from `tree` | Yes |
+| `pull_comments`, `comment` | The notes API. Leave out the notes that GitLab writes itself | Yes |
+| `request_reviewers` | `reviewer_ids`, so the class must find the number of each login. The free version takes one reviewer | Yes |
+| `Permissions.user`, `collaborators` | `GET /members/all/:user_id` and `GET /members/all`, with `access_level`. 50 (Owner) and 40 (Maintainer) give `admin`, because they manage the members. 30 (Developer) gives `curator`. The others give nothing | Yes for the levels. What they give here is a choice |
+| `Permissions.host` | The ready GitLab provider of Keycloak works only with gitlab.com. `gitlab.epfl.ch` needs the generic OIDC one, where `sub` is the number of the user | Not tested |
+| `LfsStore` | GitLab is an LFS server with HTTP Basic. If the project uses another LFS server, like eesd, LFS must be off in GitLab. Else GitLab refuses the push, because it does not have the objects | Not tested. From the source |
+| The token | A project access token. It lives 365 days at most by default, so someone must renew it | Yes |
+| The refresh job | A job on each push to the base branch, with a `resource_group` so that two never run together. A push with `CI_JOB_TOKEN` starts no pipeline, so it needs the project token | Yes for `CI_JOB_TOKEN`. Not sure that a project token starts the pipeline |
+| The job for the ids | A job in the merge request pipeline, with `CI_MERGE_REQUEST_IID` as number. "Pipelines must succeed" makes it required | Yes |
+
+Why `POST /repository/commits` does not fit:
+
+- It has no check on the head of the branch, only on each file
+  (`last_commit_id`). So an edit can be lost with no 409.
+- It takes the content of each file, not a blob sha. All the files go in one
+  JSON, so the memory grows with the upload.
+- If LFS is on, GitLab makes the pointer itself for a new file. A pointer
+  that we send becomes a pointer to a pointer.
+
+A `git push` has none of these problems: a clone with no file content, one
+commit made with `git commit-tree`, and a push without force. Git refuses it
+when the branch moved, and this is `BranchMoved`. This was tested on
+2026-12-16 between two local repositories: a merge commit that also renames a
+photo of 5 MB, and the clone stayed under 200 KB. The backend then needs
+`git` in its image.
+
+Two more differences for the builder of this class:
+
+- GitLab runs a line that starts with `/` in a description or a comment
+  (`/merge`, `/assign`). So a text from a stranger must never start a line.
+  `sinks.py` already puts `- ` or `> ` before it. Keep this rule, and do the
+  same for the `notes` of `prepare`.
+- GitLab can also remove the approvals when a commit is added (paid
+  versions).
+
+The protocol fits, with three changes that this note already has: `fork` in
+`PullInfo`, the order of `pull_commits`, and `BranchExists`.
 
 ## 1. Sign-in options
 
@@ -189,11 +285,15 @@ GitHub link at most.
 with `identityProvider`, `userId` and `userName`.
 
 - For GitHub, `userId` is the number of the account and `userName` is the
-  login on the day of the sign-in. The library keeps the number. It asks
-  GitHub for the login of this number (`GET /user/{account_id}`), then
-  reads the permission of this login. So a renamed account works with no
-  new sign-in. If another person takes the old login, they get nothing.
+  login on the day of the sign-in. The library keeps the number, and gives
+  it to `Permissions.user`. The GitHub class asks for the login of this
+  number (`GET /user/{account_id}`), then reads the permission of this
+  login. So a renamed account works with no new sign-in. If another person
+  takes the old login, they get nothing.
 - For ORCID, `userId` is the iD.
+
+Only one link can give a role: the one of the git host. `Permissions.host`
+has its alias in Keycloak, `github` today.
 
 ### Verified e-mails
 
@@ -260,12 +360,16 @@ no computed role, and drop `ADMIN_EMAILS`.
 | Source     | Gives                                                   | Read from                                            |
 | ---------- | ------------------------------------------------------- | ---------------------------------------------------- |
 | `app`      | `contributor`, `curator` or `admin`, set by an admin    | The client roles in the token                        |
-| `github`   | `admin` for admin, `curator` for write and maintain     | The permission of the linked account on the data repository |
+| `host`     | `admin` or `curator`. On GitHub: `admin` for admin, `curator` for write and maintain | The permission of the linked account on the data repository |
 | `academic` | `contributor`                                           | The domain of the address                            |
 
 The sources `app` and `academic` count only with a verified address. An
 admin gives a role to the person who owns the address, so the account must
 prove it.
+
+The source is named `host` and not `github`, because the git host can
+change. The class of the host turns its own words into `admin` or `curator`,
+so the rule never sees them. Below, "GitHub" is the host of today.
 
 Nothing in the app lowers what GitHub gives. There is no "Automatic" value
 like in resslab-hub: no app role means automatic.
@@ -320,7 +424,7 @@ The table below tells why.
 | A person with an academic address abuses the form | An admin blocks the account. The block wins over the academic source | Yes. A second academic address makes a second account. The rate limit, `max_open` and the limit per account still hold |
 | The first admin of a new project | An admin of the data repository signs in with GitHub and is admin at once | Yes |
 | An admin with no GitHub account | Another admin sets `admin` in the app. If there is no other admin, OPS gives the client role `admin` in the Keycloak console | Yes |
-| A curator from the app who can't merge on GitHub | They see the queue, and they read and edit each contribution, because the App writes the commit. They can't approve or merge. `Access.github_permission` says it, so the page can show it | Yes. Merge from the app is not in 1.0 |
+| A curator from the app who can't merge on GitHub | They see the queue, and they read and edit each contribution, because the App writes the commit. They can't approve or merge. `Access.host_permission` says it, so the page can show it | Yes. Merge from the app is not in 1.0 |
 | An admin changes their own row | Refused with 403 `cannot_change_self`, for the role and for the block | Yes |
 | The last admin | The admin who acts can't act on their own row, so one admin always stays. A change on GitHub or in the Keycloak console can still remove the last one, and the same place brings them back | Yes, with the next case |
 | Admin A blocks admin B, and B still has an old token | With the token alone, B can block A during some minutes, and the project has no admin | **No.** Fix: the admin routes read the role again before they write |
@@ -388,7 +492,7 @@ a local Keycloak of the same version.
 | The version is 26.3 or later | Ask OPS, the admin console shows it | Before 26.3, there is no `idp_link`. People link on the account page only. Before 26.2, there are no fine-grained permissions v2 |
 | An access token lives 5 minutes | Sign in on the dev client and read `exp - iat` in the token | Over 15 minutes, a block takes too long. Then `Roles` reads the block from Keycloak, kept for 60 seconds |
 | People see the page "Linked accounts" | Open `/realms/external/account` with a normal account, not an admin | `idp_link` still makes the link. To remove one, the library needs one more route, `DELETE /account/links/{provider}` |
-| `idp_link:github` works with keycloak-js | Link a GitHub account from a test page, then read `federated-identity` with the service account | People link on the account page. If this page is hidden too, only a person who signs in with GitHub has the `github` source |
+| `idp_link:github` works with keycloak-js | Link a GitHub account from a test page, then read `federated-identity` with the service account | People link on the account page. If this page is hidden too, only a person who signs in with GitHub has the `host` source |
 | ORCID works as a generic provider | On the local Keycloak, with a client of the ORCID sandbox: sign in, and make sure that `userId` is the iD | ORCID is not a way in. The iD stays a field of the form |
 | Fine-grained permissions limit the service account to one client | Give it only the roles of the dev client. Then try to reset a password and to give a role of another client. The two must answer 403 | `manage-users` stays, because the team accepted this risk |
 | "Verify email" is on | Register with an address and don't open the mail. Keycloak must not let you in | The rule still holds, because a role needs a verified address. The app must show "prove your address" and have the mail sent again |
@@ -460,8 +564,8 @@ list of the paths that a stranger can write in the data repository.
 ### How the library reads `base` and `taken`
 
 `base` is one commit, so the project never sees a mix of two versions. The
-library reads the list of the paths in one request. GitHub cuts this list
-over 100,000 files or 7 MB. Then the library raises an error.
+library reads the list of the paths in one call. GitHub cuts this list over
+100,000 files or 7 MB. Then the GitHub class raises an error.
 
 For `taken`, the sink does this, in this order:
 
@@ -505,8 +609,9 @@ give the id. The four rules:
    choose a number.
 3. A closed contribution can leave a hole. Nothing fills it, unless it was
    the last number.
-4. A CI job in the data repository refuses a number that is used twice. This
-   is the action `check-ids/` of the library.
+4. A CI job in the data repository refuses a number that is used twice. It
+   runs a command of the library, `python -m enacit4r_contrib.ids`. On
+   GitHub, the action `check-ids/` calls it.
 
 The lock covers one process. Two replicas of the backend can give the same
 number to two pull requests. So run one replica. If it still happens:
@@ -553,7 +658,7 @@ is a `Base` on a checkout. `FolderBase.write(changes)` writes the files.
 
 ### A withdrawal
 
-A withdrawal opens a pull request too. `GitHubPRSink.propose` takes a
+A withdrawal opens a pull request too. `PullRequestSink.propose` takes a
 function that gives a `Changes`:
 
 ```python
@@ -570,8 +675,8 @@ await sink.propose("withdraw/251", make, title="Withdraw N_id 251", body=reason)
 - The branch starts with `withdraw/`, not `contrib/`. So it is not in the
   queue, it does not count in `max_open`, and nobody can edit it in the app.
   The refresh takes care of it.
-- If the branch exists, `propose` refuses, because the same withdrawal is
-  already open.
+- If the branch exists, the host class raises `BranchExists` and `propose`
+  refuses, because the same withdrawal is already open.
 
 In eesd, the workflow "Withdraw" stays. It runs a command of `mmw-data` that
 calls `propose`, in place of a push to the base branch. It uses the token of
@@ -592,7 +697,7 @@ open pull request with a prefix of the library:
    the base branch.
 2. If the base branch did not change a file of this pull request, do
    nothing. There is no conflict.
-3. Make the merge commit with the Git Data API. Its tree is the tree of the
+3. Make the merge commit with `Repo.merge_commit`. Its tree is the tree of the
    base branch, with the files of the contribution added. Each table is the
    table of the base branch, with the changes of the contribution. The
    parents are the head of the branch, then the head of the base branch.
@@ -621,8 +726,22 @@ request. It does not write the same comment twice. The library can't guess
 the good value, so the owner or a curator edits the contribution, or a
 curator closes it.
 
-The action `refresh/` calls this function. The data repository adds one
-workflow:
+`refresh_all` uses only the protocol `Repo`. A command calls it, and names
+the class of the host:
+
+```sh
+python -m enacit4r_contrib.refresh \
+  --host enacit4r_contrib.github:GitHubRepo \
+  --repo EPFL-ENAC/my-data --base main \
+  --table '{"path": "data/db.csv", "id_column": "N_id", "header_rows": 4}'
+```
+
+The token is in `CONTRIB_TOKEN`. The exit code is 0 when each pull request
+was read, also with a conflict, and 1 when the host failed.
+
+The action `refresh/` only installs the library and runs this command with
+its inputs, one `--table` per line of `tables`. A GitLab CI job can run the
+same command. On GitHub, the data repository adds one workflow:
 
 ```yaml
 name: Refresh
@@ -710,7 +829,7 @@ Not tested:
 
 ### Edit an open contribution
 
-`Pipeline.update` adds a commit on the same pull request.
+`PullRequestSink.update` adds a commit on the same pull request.
 
 1. Read the pull request. Refuse it if it is closed, if it comes from a
    fork, or if its branch does not start with `branch_prefix`.
@@ -733,7 +852,7 @@ The new commit repeats the trailers of the first commit. If the editor is
 not the owner, it has one more: `Edited-by: Name <address>`.
 
 If someone changed rows of the base table by hand on the branch, the edit is
-refused with 422. The person must finish this one on GitHub.
+refused with 422. The person must finish this one on the git host.
 
 ### Photos and Git LFS
 
@@ -831,8 +950,9 @@ Submitter-id: 4f1c2d9e-...
   `Submitted-by`. A later commit can't take the contribution.
 - A person who loses or changes their address keeps their open
   contributions.
-- The branch must be on the data repository itself. In a fork, each person
-  can write the trailer that they want. 0.9.0 does not look at this.
+- The branch must be on the data repository itself (`PullInfo.fork` is
+  false). In a fork, each person can write the trailer that they want. 0.9.0
+  does not look at this.
 
 The contributions that are open before 0.10.0 have no id. For them, the
 library compares the address of `Submitted-by` with `Person.email` and
@@ -905,16 +1025,16 @@ it changes to Keycloak. If some stay, a curator can still edit them.
 | Module               | Extra      | Release | Job                                        |
 | -------------------- | ---------- | ------- | ------------------------------------------ |
 | `prepare.py`         | none       | 0.10.0, new | `Base`, `Taken`, `Changes`, `merge_tables` |
-| `refresh.py`         | none, `github` for the command | 0.10.0, new | The refresh of the open contributions |
-| `ids.py`             | none, `github` for the command | 0.10.0, new | A number that is used twice |
+| `refresh.py`         | none, the extra of the host for the command | 0.10.0, new | The refresh of the open contributions |
+| `ids.py`             | none, the extra of the host for the command | 0.10.0, new | A number that is used twice |
 | `caps.py`            | none       | 0.10.0, new | The size of a CSV, of a photo, of the list of issues |
 | `curation.py`        | none       | 0.10.0, new | The routes of the review page          |
 | `ingest.py`          | none       | 0.10.0, changed | `Plan` without a checkout          |
 | `sinks.py`           | none       | 0.10.0, changed | `prepare`, the edit, `propose`     |
 | `tables.py`          | none       | 0.10.0, changed | `header_rows`, `added_rows`, `merge_table` |
 | `contributions.py`, `trailers.py` | none | 0.10.0, changed | Read one contribution, the owner |
-| `repo.py`, `github.py`, `testing.py` | `github` for `github.py` | 0.10.0, changed | More reads, and the merge commit |
-| `pipeline.py`, `api.py`, `bundle.py` | none | 0.10.0, changed | `Person`, the edit, the kept files |
+| `repo.py`, `github.py`, `testing.py` | `github` for `github.py` | 0.10.0, changed | The protocol of the git host: more reads, and the merge commit |
+| `pipeline.py`, `api.py`, `bundle.py` | none | 0.10.0, changed | `Person`, the caps, the route of the edit, the kept files |
 | `lfs.py`             | `github`   | 0.10.0, changed | Read an object                     |
 | `account.py`, `testing_accounts.py` | none | After the test, new | The types of the accounts, and the fakes |
 | `keycloak.py`        | `keycloak` | After the test, new | The users of `enacit4r-auth` as `Account` |
@@ -930,7 +1050,7 @@ from fastapi import Depends, FastAPI
 from enacit4r_contrib import Person, Pipeline, TableMerge, contribution_router
 from enacit4r_contrib.curation import curation_router
 from enacit4r_contrib.github import GitHubRepo
-from enacit4r_contrib.sinks import GitHubPRSink
+from enacit4r_contrib.sinks import PullRequestSink
 
 repo = GitHubRepo(
     "EPFL-ENAC/my-data",
@@ -939,7 +1059,7 @@ repo = GitHubRepo(
     installation_id=installation_id,
 )
 tables = [TableMerge("data/db.csv", id_column="N_id", header_rows=4)]
-sink = GitHubPRSink(repo, base="main", tables=tables, prepare=prepare, lfs=lfs)
+sink = PullRequestSink(repo, base="main", tables=tables, prepare=prepare, lfs=lfs)
 
 
 async def identity(user=Depends(my_sign_in)) -> Person | None:
@@ -962,7 +1082,8 @@ app.include_router(
 )
 ```
 
-`prepare` and `identity` are optional. Use `background=True` when a project
+`GitHubRepo` is the only name of a git host here. `prepare` and `identity`
+are optional. Use `background=True` when a project
 sends photos, because `submit` can take minutes.
 
 ### `repo.py`
@@ -984,10 +1105,14 @@ class Blob:
 Source = bytes | Path | Blob
 
 
+class BranchExists(Exception):
+    """`create_branch_commit` found a branch with this name."""
+
+
 class Repo(Protocol):
     """Only what is new or changed. The reads that were optional in 0.9.0
     (`open_pulls`, `get_pull`, `pull_commits`, `pull_comments`) are now part of
-    the protocol."""
+    the protocol. `pull_commits` gives the oldest commit first."""
 
     async def head(self, branch: str) -> str: ...
 
@@ -995,8 +1120,8 @@ class Repo(Protocol):
         """The last commit that the two have in common."""
 
     async def tree(self, ref: str) -> Mapping[str, str]:
-        """Each file path at `ref`, with its blob sha. Raise when GitHub cuts
-        the list."""
+        """Each file path at `ref`, with its blob sha. Raise when the host
+        does not give the full list."""
 
     async def get_blob(self, sha: str) -> bytes: ...
 
@@ -1010,7 +1135,8 @@ class Repo(Protocol):
         deletions: Sequence[str] = (),
         start: str | None = None,
     ) -> str:
-        """start: the commit to build on. None is the head of `base`."""
+        """start: the commit to build on. None is the head of `base`. Raise
+        `BranchExists`."""
 
     async def merge_commit(
         self,
@@ -1028,6 +1154,11 @@ class Repo(Protocol):
     async def comment(self, number: int, body: str) -> None: ...
 ```
 
+- `PullInfo` gets `fork: bool`. Each host class works it out, so nobody
+  compares the name of a repository outside of the class. `number` is the
+  number that people see.
+- A host class takes `(repo: str, *, token: str)` at least, because the
+  commands build it this way.
 - `commit_on_branch` takes `Mapping[str, Source]` too.
 - `GitHubRepo` reads a `Path` just before it sends it, one at a time. Today
   the sink reads all the files first. Send each tree request when it is
@@ -1195,22 +1326,10 @@ class Person:
     fields: Mapping[str, str] = field(default_factory=dict)
 
 
-@dataclass(frozen=True)
-class Receipt:
-    id: str
-    url: str
-    number: int | None = None  # new: the pull request
-    head_sha: str = ""  # new: give it back to the next edit
-
-
 class Refused(Exception):
     """The sink can't take this bundle. The router answers 422."""
 
     issues: list[Issue]
-
-
-class NotAllowed(Exception):
-    """Not the owner and not a curator. The router answers 403."""
 
 
 class Pipeline:
@@ -1233,20 +1352,6 @@ class Pipeline:
         person: Person | None = None,
     ) -> tuple[Report, Receipt | None]: ...
 
-    async def update(
-        self,
-        number: int,
-        head_sha: str,
-        bundle: Bundle,
-        person: Person,
-        intake: Sequence[Issue] = (),
-        *,
-        keep: Mapping[str, str] | None = None,
-    ) -> tuple[Report, Receipt | None]:
-        """The edit of section 5. `max_open` does not count here. Raise
-        `NotAContribution`, `NotAllowed`, `BranchMoved` or `Refused`, and
-        TypeError when the sink has no `update`, like `DraftSink`."""
-
 
 def source(bundle: Bundle, path: str) -> Source:
     """In `bundle.py`. The bytes of a dict bundle, the `Path` of a
@@ -1257,6 +1362,10 @@ def source(bundle: Bundle, path: str) -> Source:
 disk for the validator, and remembers the `Blob`. `BranchMoved` gets
 `reason` and `head_sha`.
 
+`Receipt` does not change (`id` and `url`). `Pipeline` knows nothing of a
+pull request. `check` runs the caps too, and the edit is in the sink. This
+keeps the place for [other sinks](#after-10-a-contribution-that-is-an-issue).
+
 `Pipeline` gives `person` to a sink only when there is one. So `DraftSink`
 and the sinks of the projects still work when there is no `identity`. With
 an `identity`, a custom sink must accept `person`, and `DraftSink` ignores
@@ -1266,17 +1375,24 @@ it.
 
 ```python
 from collections.abc import Awaitable, Callable, Mapping, Sequence
+from dataclasses import dataclass
 from datetime import date
 
 from enacit4r_contrib.issues import Report
 from enacit4r_contrib.lfs import LfsStore
 from enacit4r_contrib.pipeline import Bundle, Contributor, Person, Receipt
 from enacit4r_contrib.prepare import Base, Changes, Prepare, Taken
-from enacit4r_contrib.repo import Contribution, Repo
+from enacit4r_contrib.repo import Repo
 from enacit4r_contrib.tables import TableMerge
 
 
-class GitHubPRSink:
+@dataclass(frozen=True)
+class PullReceipt(Receipt):
+    number: int
+    head_sha: str  # give it back to the next edit
+
+
+class PullRequestSink:
     def __init__(
         self,
         repo: Repo,
@@ -1300,20 +1416,21 @@ class GitHubPRSink:
         report: Report,
         *,
         person: Person | None = None,
-    ) -> Receipt: ...
-
-    async def contribution(self, number: int) -> Contribution:
-        """Raise `NotAContribution`."""
-
-    async def keep(
-        self, number: int, head_sha: str, bundle: Bundle, keep: Mapping[str, str]
-    ) -> None:
-        """Put the kept files of the branch in the bundle. Raise `Refused`."""
+    ) -> PullReceipt: ...
 
     async def update(
-        self, number: int, head_sha: str, bundle: Bundle, person: Person, report: Report
-    ) -> Receipt:
-        """`Pipeline.update` makes sure that the person has the right."""
+        self,
+        number: int,
+        head_sha: str,
+        bundle: Bundle,
+        person: Person,
+        *,
+        check: Callable[[Bundle], Awaitable[Report]],
+        keep: Mapping[str, str] | None = None,
+    ) -> tuple[Report, PullReceipt | None]:
+        """The edit of section 5. It calls `check` when the kept files are in
+        the bundle. No receipt when the report has errors. Raise
+        `NotAContribution`, `NotAllowed`, `BranchMoved` or `Refused`."""
 
     async def propose(
         self,
@@ -1322,7 +1439,7 @@ class GitHubPRSink:
         *,
         title: str,
         body: str = "",
-    ) -> Receipt:
+    ) -> PullReceipt:
         """A pull request that is not a contribution, like a withdrawal. Raise
         ValueError when `branch` starts with `branch_prefix`."""
 
@@ -1347,6 +1464,10 @@ from enacit4r_contrib.tables import AddedRows, TableMerge
 
 class NotAContribution(Exception):
     """Closed, from a fork, or with a branch that the library did not make."""
+
+
+class NotAllowed(Exception):
+    """Not the owner and not a curator. The router answers 403."""
 
 
 @dataclass(frozen=True)
@@ -1411,9 +1532,12 @@ No new argument. `identity` now gives a `Person`, and it adds one route:
 
 - `POST /contributions`: the name, the address and `fields` of the `Person`
   replace the ones of the form. With `identity`, a visitor gets 401.
-- `PUT /contributions/{number}`: the edit. It takes `files`, `head_sha` and
-  `keep`, and no field for the contributor. It answers 200 with the report,
-  `id`, `url`, `number` and `head_sha`. With `background=True`, it answers
+- `PUT /contributions/{number}`: the edit. The route exists only when there
+  is an `identity` and the sink has an `update`, so not for `DraftSink`. The
+  router gives `check`: the issues of the intake, then `Pipeline.check`.
+- `PUT` takes `files`, `head_sha` and `keep`, and no field for the
+  contributor. It answers 200 with the report and each field of the receipt
+  (`id`, `url`, `number`, `head_sha`). With `background=True`, it answers
   202 and a job, as `POST` does. Then the answers of the table below are the
   `status` of the job.
 - `POST /validate` stays open to each visitor.
@@ -1426,7 +1550,7 @@ No new argument. `identity` now gives a `Person`, and it adds one route:
 | 409             | `BranchMoved`, with `reason` and `head_sha`             |
 | 422             | The report has errors, or `Refused`                     |
 | 429             | The rate limit, the same as `POST`                      |
-| 502             | GitHub or the LFS server failed                         |
+| 502             | The git host or the LFS server failed                   |
 
 `POST /contributions` also answers 422 for `Refused`. In 0.9.0, a duplicate
 id that only the sink saw was a 502.
@@ -1487,11 +1611,16 @@ def cut_issues(issues: Sequence[Issue], caps: Caps) -> list[Issue]: ...
 `caps.py` imports `Bundle` only for the types, because `pipeline.py` imports
 `caps.py`.
 
-The two actions, `refresh/` and `check-ids/`, are composite. They run
+The two actions, `refresh/` and `check-ids/`, are composite. They only run
 `python -m enacit4r_contrib.refresh` and `python -m enacit4r_contrib.ids`
-with `uv`, from the version of the library that the workflow names. They
-need no checkout of the data repository. `check-ids` runs on `pull_request`
-with the default token, which only reads.
+with `uv`, from the version of the library that the workflow names. The two
+commands take the same `--host`, `--repo`, `--base` and `--table`, and `ids`
+takes `--number` too. `ids` prints the numbers and exits with 1 when one is
+used twice. They need no checkout of the data repository. `check-ids` runs
+on `pull_request` with the default token, which only reads.
+
+`--host` is a path to import, `module:Class`. So `refresh.py` and `ids.py`
+don't name GitHub. Only `action.yml` does.
 
 The list of tables is in two places, the backend and the workflow. The two
 must be the same.
@@ -1536,7 +1665,7 @@ from typing import Literal, Protocol
 
 Role = Literal["viewer", "contributor", "curator", "admin"]
 AppRole = Literal["contributor", "curator", "admin"]
-Source = Literal["app", "github", "academic"]
+GrantSource = Literal["app", "host", "academic"]
 
 ROLE_ORDER: tuple[Role, ...] = ("viewer", "contributor", "curator", "admin")
 """From the weakest to the strongest."""
@@ -1573,7 +1702,7 @@ class Account:
 class Grant:
     """What one source gives. `detail` tells why: "write", "epfl.ch"."""
 
-    source: Source
+    source: GrantSource
     role: Role
     detail: str = ""
 
@@ -1585,9 +1714,9 @@ class Access:
     account: Account
     role: Role | None  # None: the account is blocked
     grants: tuple[Grant, ...] = ()  # also filled for a blocked account
-    github_login: str | None = None
-    github_permission: str | None = None
-    stale: bool = False  # GitHub or Keycloak did not answer: an old value
+    host_login: str | None = None
+    host_permission: str | None = None  # the word of the git host: "write"
+    stale: bool = False  # the git host or Keycloak did not answer: an old value
 
     def at_least(self, minimum: Role) -> bool:
         if self.role is None:
@@ -1596,10 +1725,13 @@ class Access:
 
 
 @dataclass(frozen=True)
-class Collaborator:
-    id: str  # the GitHub number, as text
+class HostUser:
+    """An account of the git host, and what it can do on the data repository."""
+
+    id: str  # the number on the host, as text
     login: str
-    permission: str  # one of repo.ROLES
+    permission: str  # the word of the host, for the page: "write", "Developer"
+    role: Role | None  # what this gives here: "admin", "curator" or None
 
 
 class Directory(Protocol):
@@ -1638,15 +1770,14 @@ class Permissions(Protocol):
     """Who can do what on the data repository. `github.GitHubRepo` is the real
     one, `testing.FakeRepo` and `testing_accounts.FakePermissions` the fakes."""
 
-    async def permission(self, login: str) -> str:
-        """One of `repo.ROLES`, "none" for an unknown login."""
+    host: str  # the alias of the git host in Keycloak, as in `Identity.provider`
+
+    async def user(self, user_id: str) -> HostUser | None:
+        """None when the number does not exist. `role` is None when the person
+        has no right to write."""
         ...
 
-    async def login_of(self, user_id: str) -> str | None:
-        """The current login of a GitHub number, None when it does not exist."""
-        ...
-
-    async def collaborators(self) -> list[Collaborator]: ...
+    async def collaborators(self) -> list[HostUser]: ...
 ```
 
 ### `testing_accounts.py`, the fakes
@@ -1662,7 +1793,7 @@ from enacit4r_contrib.account import (
     ROLE_ORDER,
     Account,
     AppRole,
-    Collaborator,
+    HostUser,
     Identity,
 )
 
@@ -1727,29 +1858,21 @@ class FakeDirectory:
 
 @dataclass
 class FakePermissions:
-    logins: dict[str, str] = field(default_factory=dict)  # GitHub number -> login
-    permissions: dict[str, str] = field(default_factory=dict)  # login -> role
+    users: dict[str, HostUser] = field(default_factory=dict)  # number -> user
+    host: str = "github"
     fail_on: str | None = None
 
     def _maybe_fail(self, method: str) -> None:
         if self.fail_on == method:
             raise RuntimeError(f"{method} failed (fail_on)")
 
-    async def permission(self, login: str) -> str:
-        self._maybe_fail("permission")
-        return self.permissions.get(login, "none")
+    async def user(self, user_id: str) -> HostUser | None:
+        self._maybe_fail("user")
+        return self.users.get(user_id)
 
-    async def login_of(self, user_id: str) -> str | None:
-        self._maybe_fail("login_of")
-        return self.logins.get(user_id)
-
-    async def collaborators(self) -> list[Collaborator]:
+    async def collaborators(self) -> list[HostUser]:
         self._maybe_fail("collaborators")
-        return [
-            Collaborator(number, login, self.permissions[login])
-            for number, login in self.logins.items()
-            if login in self.permissions
-        ]
+        return list(self.users.values())
 ```
 
 ### `keycloak.py`
@@ -1776,7 +1899,6 @@ class KeycloakAccounts:
         clients: Sequence[str],
         invite_redirect: str | None = None,
         invite_seconds: int = 7 * 24 * 3600,
-        github: str = "github",
     ) -> None:
         """client_id: the backend client, which holds the five roles.
         clients: the frontend clients. A token with another `azp` is refused.
@@ -1806,15 +1928,21 @@ all the pages of the members: without `max`, Keycloak can cut the list.
 import time
 from collections.abc import Awaitable, Callable, Sequence
 
-from enacit4r_contrib.account import Access, Account, Directory, Permissions, Role
+from enacit4r_contrib.account import (
+    Access,
+    Account,
+    Directory,
+    HostUser,
+    Permissions,
+    Role,
+)
 from enacit4r_contrib.pipeline import Person
 
 
 def resolve(
     account: Account,
     *,
-    github_login: str | None = None,
-    github_permission: str | None = None,
+    host_user: HostUser | None = None,
     academic: bool = False,
 ) -> Access:
     """The rule of section 3, with no call and no cache."""
@@ -1842,7 +1970,7 @@ class Roles:
         timeout: float = 5,
         clock: Callable[[], float] = time.monotonic,
     ) -> None:
-        """permissions=None: no GitHub source. is_academic=None: no academic one."""
+        """permissions=None: no `host` source. is_academic=None: no academic one."""
 
     def require(self, minimum: Role) -> Callable[..., Awaitable[Access]]:
         """A dependency: 401 `sign_in`, 403 `blocked`, or 403 `needs_<minimum>`."""
@@ -1852,11 +1980,11 @@ class Roles:
         the address of the person."""
 
     async def access(self, account: Account, *, fresh: bool = False) -> Access:
-        """fresh=True reads the account, its links and GitHub again."""
+        """fresh=True reads the account, its links and the git host again."""
 
     async def access_all(self, accounts: Sequence[Account]) -> list[Access]:
-        """For the admin page. It calls `collaborators()` once, and
-        `permission()` only for a linked login that is not in the list."""
+        """For the admin page. It calls `collaborators()` once, and `user()`
+        only for a linked number that is not in the list."""
 
     def forget(self, account_id: str) -> None:
         """Drop what the cache holds on this account."""
@@ -1866,6 +1994,9 @@ def is_academic(email: str, extra_domains: Sequence[str] = ()) -> bool:
     """In `academic.py`. The rules of `auth/roles.py` of resslab-hub: the swot
     list, its stoplist, and the extra domains first."""
 ```
+
+`Roles` reads the link whose provider is `permissions.host`, and gives its
+number to `permissions.user`.
 
 To add domains, give
 `is_academic=lambda email: is_academic(email, ["empa.ch"])`.
@@ -1909,23 +2040,28 @@ answer 503. An access in JSON:
   "app_role": "contributor",
   "grants": [
     { "source": "app", "role": "contributor", "detail": "" },
-    { "source": "github", "role": "admin", "detail": "admin" }
+    { "source": "host", "role": "admin", "detail": "admin" }
   ],
-  "github_login": "ada",
-  "github_permission": "admin",
+  "host_login": "ada",
+  "host_permission": "admin",
   "stale": false
 }
 ```
 
-`Permissions` moves from `repo.py` to `account.py`. `repo.py` imports it from
-there, so the old import still works. `FakeRepo` gets one more field:
-`logins: dict[str, str]`, from a GitHub number to a login.
+`Permissions` moves from `repo.py` to `account.py`, with the two new methods.
+`repo.py` imports it from there, so the old import still works. `GitHubRepo`
+and `FakeRepo` get `host`, `user` and `collaborators`. `FakeRepo` gets one
+more field: `users: dict[str, HostUser]`.
+
+`identity.py` (`github_reviewer`) is the only other module that names GitHub.
+It goes away with the roles.
 
 ### Breaking changes from 0.9.0 to 0.10.0
 
 | Change                                                        | What to do                                                  |
 | ------------------------------------------------------------- | ----------------------------------------------------------- |
 | The actions `ingest/` and `withdraw/` are gone                | Remove the ingest workflow, and open a pull request in the withdraw one. Add "Refresh", and `check-ids` for a counter |
+| `GitHubPRSink` is now `PullRequestSink`                       | Change the name. It works for each git host                 |
 | `GitHubPRSink(folder=...)` and the `submissions/` mode are gone | Give `tables=[...]`, and a `prepare` if necessary          |
 | `GitHubPRSink(table=t)`                                       | `tables=[t]`                                                |
 | `Plan` takes paths of the repository and writes nothing       | `return await plan.changes(base)`                           |
@@ -1935,7 +2071,7 @@ there, so the old import still works. `FakeRepo` gets one more field:
 | With `identity`, a visitor can't send a contribution          | Leave `identity` out to let visitors send                   |
 | With `identity`, a custom sink gets `person`                  | Add `person=None` to its `submit`                           |
 | The sink refuses a file that exists on the base branch        | Give a new name to the file                                 |
-| A custom `Repo` class                                         | Add the new methods of `repo.py`                            |
+| A custom `Repo` class                                         | Add the new methods of `repo.py`, and `PullInfo.fork`       |
 | `TableError` and `DuplicateIds` from `GitHubPRSink.submit`    | Catch `Refused`. `merge_rows` still raises them             |
 | `merge_rows` keeps the bytes of the old rows                  | Nothing. The BOM and the quotes stay                        |
 | The caps are on, and the limit of 5 per account               | `Pipeline(caps=None)` turns the caps off. `max_open_per_person` changes the limit |
@@ -1949,7 +2085,7 @@ before the upgrade. The old actions still work with their old tag.
 | Change                                                         | What to do                            |
 | -------------------------------------------------------------- | ------------------------------------- |
 | `identity.github_reviewer` and `keycloak_github_login` are gone | `Roles.reviewer()`                   |
-| A custom `Permissions` class                                   | Add `login_of` and `collaborators`    |
+| A custom `Permissions` class                                   | Add `host`, `user` and `collaborators` |
 | The `Submitter-id` is the Keycloak id, if you use the accounts | Merge or close the open contributions before |
 
 A project that keeps its own sign-in changes nothing else. It still gives
@@ -1972,6 +2108,45 @@ allow-direct-references = true
 not exist yet (see section 2). With 0.8.0, it resolves together with the
 `github` extra on Python 3.12 (tested on 2026-12-15). A project that also has
 `enacit4r-auth` must use the same tag.
+
+## After 1.0: a contribution that is an issue
+
+Nothing to build now. This section only makes sure that it stays possible.
+
+In Datalakes, experts look at the data online and report a problem. The
+report is an issue in the data repository. Later, a pull request fixes the
+data.
+
+How it plugs in:
+
+- A new sink, for example `TicketSink`. `submit` opens an issue with the text
+  of the report, and gives a `Receipt` (`id` and `url`). `open_count` counts
+  the open issues with the label of the library. It has no `update`, no
+  `prepare` and no tables.
+- A small protocol next to `Repo`, with two methods: open a ticket, and list
+  the open ones with a label. The word is "ticket", because an `Issue` in
+  this library is already a problem in a file. `GitHubRepo` can have the two
+  protocols, so the project still gives one object.
+- The fix is `PullRequestSink.propose`, with `Fixes #12` in the body. GitHub
+  and GitLab close the issue when the pull request is merged in the default
+  branch.
+- An issue has no commit. So the `Submitted-by` and `Submitter-id` lines go
+  at the end of its text, in the same format.
+
+Does something in this note block it?
+
+| Part | Stays general? |
+| ---- | -------------- |
+| `Sink` | Yes: `submit` and `open_count`. The edit is only in `PullRequestSink` |
+| `Receipt` | Yes: `id` and `url`. The number and the `head_sha` are in `PullReceipt` |
+| `Pipeline` | Yes: the caps, the validator, the two limits of open contributions. It never names a pull request |
+| `Person`, `Contributor` | Yes. A project can give its own model for the form (the dataset, the column, the period) |
+| `contribution_router` | Yes. `PUT` exists only when the sink has an `update` |
+| `prepare`, `Plan`, the refresh, the ids, `curation_router` | No, and this is on purpose. They belong to the pull request sink |
+
+One thing must change on that day: `read_upload` refuses an upload with no
+file ("No files to submit"), and a report can have none. A project that wants
+the two uses two routers, each one with its own `Pipeline`.
 
 ## Work split
 
@@ -2024,7 +2199,7 @@ wrong, the branch stops and says it.
 | Branch                   | Code                                                                                   | Tests                                                       | Docs                                                             |
 | ------------------------ | -------------------------------------------------------------------------------------- | ----------------------------------------------------------- | ---------------------------------------------------------------- |
 | `feat/keycloak-accounts` | `account.py`, `testing_accounts.py`, `keycloak.py`, `pyproject.toml` (the extra), `uv.lock` | `test_account.py`, `test_testing_accounts.py`, `test_keycloak.py` | `sign-in.md`                                         |
-| `feat/roles`             | `roles.py`, `academic.py`, `admin.py`, removes `identity.py`. `login_of` and `collaborators` in `repo.py`, `github.py` and `testing.py` | `test_roles.py`, `test_academic.py`, `test_admin.py`, `test_github.py`, `test_testing.py`, removes `test_identity.py` | `roles.md` (new) |
+| `feat/roles`             | `roles.py`, `academic.py`, `admin.py`, removes `identity.py`. `host`, `user` and `collaborators` in `repo.py`, `github.py` and `testing.py` | `test_roles.py`, `test_academic.py`, `test_admin.py`, `test_github.py`, `test_testing.py`, removes `test_identity.py` | `roles.md` (new) |
 | Wiring, after the merge of the two | `__init__.py`, the version                                                   | `test_wiring.py`: the full example with the fakes           | `CHANGELOG.md`, `README.md`, `CLAUDE.md`, `zensical.toml`, `index.md`, `getting-started.md`, `drafts.md`, `adopt.md`, `migrate-1.0.md` (new) |
 
 - `feat/keycloak-accounts` never computes a role.
@@ -2084,6 +2259,19 @@ For OPS:
   [start a workflow from a workflow](https://docs.github.com/en/actions/how-tos/write-workflows/choose-when-workflows-run/trigger-a-workflow),
   [rules of a branch](https://docs.github.com/en/repositories/configuring-branches-and-merges-in-your-repository/managing-rulesets/available-rules-for-rulesets),
   [create-github-app-token](https://github.com/actions/create-github-app-token).
+- GitLab: [commits](https://docs.gitlab.com/api/commits/),
+  [repositories](https://docs.gitlab.com/api/repositories/),
+  [merge requests](https://docs.gitlab.com/api/merge_requests/),
+  [members](https://docs.gitlab.com/api/project_members/),
+  [roles](https://docs.gitlab.com/user/permissions/),
+  [project access tokens](https://docs.gitlab.com/user/project/settings/project_access_tokens/),
+  [CI job token](https://docs.gitlab.com/ci/jobs/ci_job_token/),
+  [quick actions](https://docs.gitlab.com/user/project/quick_actions/),
+  [OIDC provider](https://docs.gitlab.com/integration/openid_connect_provider/),
+  and the source of the
+  [LFS pointers](https://gitlab.com/gitlab-org/gitlab/-/blob/master/app/services/lfs/file_transformer.rb)
+  and of the [LFS check](https://gitlab.com/gitlab-org/gitlab/-/blob/master/lib/gitlab/checks/lfs_integrity.rb).
+  Keycloak: [GitLab provider](https://github.com/keycloak/keycloak/blob/26.8.2/services/src/main/java/org/keycloak/social/gitlab/GitLabIdentityProvider.java).
 - Git LFS: [batch API](https://github.com/git-lfs/git-lfs/blob/main/docs/api/batch.md).
 - eesd: [the data repository](https://github.com/EPFL-ENAC/eesd-modern-masonry-walls-data)
   with `mmw-data`, and [the site](https://github.com/EPFL-ENAC/eesd-modern-masonry-walls-db)
