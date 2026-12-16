@@ -23,7 +23,7 @@ and the decisions of Pierre.
 
 | Release | What is in it | What a project gives | When |
 | ------- | ------------- | -------------------- | ---- |
-| 0.10.0  | The pull request part alone: real tables, edit, read back, refresh. No Keycloak, no accounts, no roles | A data repository and a GitHub App. Its own sign-in, if it has one | Now, on the branch `feat/pr-first` |
+| 0.10.0  | The pull request part alone: real tables, edit, read back, refresh. No Keycloak, no accounts, no roles | A data repository and a GitHub App. Its own sign-in, if it has one | Now, in [three steps](#work-split) |
 | The next one | The accounts and the roles | A Keycloak client too | After the [Keycloak test](#the-keycloak-test) |
 | 1.0.0   | The same code, with a stable API | The same | When resslab-hub and eesd both run it in production |
 
@@ -54,7 +54,7 @@ The path of a contribution in 0.10.0:
 | Pull request | Library     | One branch, one commit, one pull request with the final data              |
 | Review       | Curator     | Reads the new rows and files. The owner or a curator can edit             |
 | Merge        | Curator     | On GitHub                                                                 |
-| Refresh      | Library     | An action puts the other open contributions on top of the new base branch |
+| Refresh      | Library     | Puts an open contribution on top of the new base branch. At once when a curator opens it, and 10 minutes after the last merge for the others |
 | Load         | Project     | Its own workflow loads the merged tables. No workflow pushes to the base branch |
 
 ![The path of a contribution: form, checks, prepare, pull request, review, merge, load. An edit adds a commit on the same pull request. The refresh puts the other open contributions on top of the new base.](img/design-1.0-path.png)
@@ -80,7 +80,9 @@ the library must work with GitLab one day. The team already has a group on
 
 Recommendation: only `github.py` knows GitHub. All the other modules use the
 protocols `Repo` and `Permissions`. `lfs.py` follows the Git LFS
-specification, so it works with each LFS server.
+specification, so it works with each LFS server. It gets
+[its own extra](#the-extra-lfs), so a project on another host does not
+install the GitHub packages.
 
 In this note, "pull request" is also the merge request of GitLab.
 
@@ -95,7 +97,8 @@ In this note, "pull request" is also the merge request of GitLab.
 | The permission that gives a role | `Permissions.user` and `HostUser.role`, which is already `admin`, `curator` or None | The words `write`, `maintain`, `admin`, and what each one gives |
 | The linked login | `Permissions.host`, the alias in Keycloak, and the number of the account | `GET /user/{account_id}` |
 | The token | Nothing. The project gives it when it builds the class | The App, or a token |
-| The action of the refresh | The command `python -m enacit4r_contrib.refresh` | `refresh/action.yml`, the workflow, the App token |
+| The action of the refresh | The command `python -m enacit4r_contrib.refresh`, for one number or for all | `refresh/action.yml`, the workflow with its wait and its `concurrency` group, the App token |
+| The paths that nobody can write | The rule of the dot, in `sinks.py`. It names no host: `.github/` and `.gitlab-ci.yml` both start with a dot | The permission "Workflows" of the App |
 | The CI job for the ids | The command `python -m enacit4r_contrib.ids` | `check-ids/action.yml`, the number of the pull request |
 | Git LFS | `LfsStore(url, credentials, patterns)`, as today | Nothing. The project gives the URL of the server |
 | The names | `PullRequestSink` in place of `GitHubPRSink`. The role source is `host`, and the JSON has `host_login` and `host_permission` | `GitHubRepo`, and the extra `github` |
@@ -134,7 +137,7 @@ fits. The facts come from the docs and the source of GitLab, read on
 | `Permissions.host` | The ready GitLab provider of Keycloak works only with gitlab.com. `gitlab.epfl.ch` needs the generic OIDC one, where `sub` is the number of the user | Not tested |
 | `LfsStore` | GitLab is an LFS server with HTTP Basic. If the project uses another LFS server, like eesd, LFS must be off in GitLab. Else GitLab refuses the push, because it does not have the objects | Not tested. From the source |
 | The token | A project access token. It lives 365 days at most by default, so someone must renew it | Yes |
-| The refresh job | A job on each push to the base branch, with a `resource_group` so that two never run together. A push with `CI_JOB_TOKEN` starts no pipeline, so it needs the project token | Yes for `CI_JOB_TOKEN`. Not sure that a project token starts the pipeline |
+| The refresh job | A job on each push to the base branch, with `when: delayed` and `start_in: 10 minutes`, so the wait uses no runner. `workflow:auto_cancel` stops the old run. A push with `CI_JOB_TOKEN` starts no pipeline, so it needs the project token | Yes for the delay and for `CI_JOB_TOKEN`. Not sure that a new push cancels a delayed job, or that a project token starts the pipeline |
 | The job for the ids | A job in the merge request pipeline, with `CI_MERGE_REQUEST_IID` as number. "Pipelines must succeed" makes it required | Yes |
 
 Why `POST /repository/commits` does not fit:
@@ -506,7 +509,7 @@ The result goes in this note, with the date, before the branch starts.
 
 This is 0.10.0. Recommendation: the project gives one function, `prepare`,
 that makes the final files. The sink writes them in one pull request, and
-an action keeps the open ones mergeable. Nothing is stored outside of git.
+the refresh keeps the open ones mergeable. Nothing is stored outside of git.
 
 ### `prepare`, the function of the project
 
@@ -519,7 +522,7 @@ The sink calls it after the validator, and before it writes anything.
 | Argument | What it is |
 | -------- | ---------- |
 | `bundle` | The upload. The files stay on the disk. `source(bundle, path)` gives a path and not the bytes |
-| `base`   | The base branch at one commit: `base.paths` (each path with its blob sha) and `await base.read(path)`. No checkout |
+| `base`   | The base branch at one commit: `base.paths` (each path with its blob sha), `base.tables` (the list of the tables) and `await base.read(path)`. No checkout |
 | `taken`  | The ids in use: in the base tables, in each open contribution, and in this one when it is an edit |
 
 It gives back a `Changes`:
@@ -535,8 +538,8 @@ If the data is not good, `prepare` raises `IngestError` with its issues. The
 sink turns it into `Refused`, and the router answers 422. Any other error is
 a 502.
 
-The default is `merge_tables(tables)`, made from the `TableMerge` list. It
-fits resslab-hub:
+The default is `merge_tables`. It uses `base.tables`, and it fits
+resslab-hub:
 
 - If a file of the bundle is at the path of a table, its rows go at the end
   of the table of the base branch.
@@ -546,20 +549,112 @@ fits resslab-hub:
 For eesd, `prepare` is the ingest of `mmw-data`: it gives the numbers,
 renames the files, and adds the rows of the References CSV.
 
-`tables` is always necessary, also with a `prepare`. The read of a
-contribution, `taken` and the refresh need to know which files are tables.
-
 After `prepare`, the sink refuses with `Refused`, and writes nothing, when:
 
 - An id is in the base table or in an open contribution, or appears twice.
 - A column is not in the table.
 - A file that is not a table already exists on the base branch.
+- A path is [protected](#the-paths-that-the-sink-never-writes).
 
 If `prepare` changes a row of the base, this is a bug of the project. The
 sink raises an error, and the router answers 502.
 
-With the default `prepare`, the project must keep `allow` narrow. It is the
-list of the paths that a stranger can write in the data repository.
+### The list of the tables
+
+The backend, the refresh and `check-ids` need the same list of tables, also
+when the project has its own `prepare`. If two lists differ, for example on
+`header_rows`, the refresh merges in another way than the backend, with no
+error.
+
+Recommendation: one file, `.contrib.toml`, at the root of the data
+repository. Nobody else has a list, not the code of the backend and not a
+workflow.
+
+```toml
+[[tables]]
+path = "data/ModernMasonryDatabase_EIA_Database.csv"
+id_column = "N_id"
+header_rows = 4
+
+[[tables]]
+path = "data/01_references/ModernMasonryDatabase_EIA_References.csv"
+id_column = "Nref"
+```
+
+- The keys are the fields of `TableMerge`.
+- The library reads it with `Repo`, at the commit that it works on. The file
+  is next to the tables, so one commit can add a header row and change
+  `header_rows`. The backend needs no restart.
+- `submit`, the refresh and `check-ids` take the file of the head of the base
+  branch. The edit and the read of a contribution take the one of the merge
+  base. A pull request can't change its own check.
+- A contribution that is older than the file has no `.contrib.toml` in its
+  merge base. Then the library takes the one of the head of the base branch.
+- It fails loud. These give a `TableError` that names the problem: no file,
+  an unknown key, the same path twice, a table that is not on the base
+  branch. The backend answers 502 and logs it. The commands exit with 1. The
+  refresh runs after each merge, so a bad file gives a red run soon after it
+  is merged.
+- The name starts with a dot, so a contribution can never change it.
+- A project with several base branches has the file on each one.
+
+The other way is to keep two lists, with a check that compares them. It finds
+the error late, and someone must change two repositories at the same time.
+
+### The paths that the sink never writes
+
+A file of a stranger goes at its real path, on a branch of the data
+repository itself and not of a fork. So the workflows of this pull request
+can read the secrets of the repository. If a stranger can write a workflow,
+or a script that a workflow runs, they can take these secrets.
+
+So the sink refuses a path in two cases:
+
+1. A part of the path starts with a dot. This covers `.github/`,
+   `.gitattributes`, `.gitmodules`, `.lfsconfig`, `.gitlab-ci.yml` and
+   `.contrib.toml`, in each folder. It is always on.
+2. The path matches `protected`, the patterns of the project. They work like
+   the ones of `allow`, but upper and lower case are the same.
+
+```python
+sink = PullRequestSink(repo, base="main", protected=["tools/*", "Makefile"])
+```
+
+The sink looks at what `prepare` gives, in `files` and in `deletions`. So the
+rule also holds when `prepare` makes a path from the name of an upload. It
+runs in `submit`, `update` and `propose`, and raises `Refused` with one issue
+per path. These paths also pass the check of `read_upload` (no `..`, no
+absolute path).
+
+`propose` follows the same rule. The project runs it, but the number and the
+reason can come from a form, and a withdrawal never needs these files. To
+change a workflow or `.contrib.toml`, a person opens a normal pull request.
+
+GitHub alone is not enough. This is what it does when the App does not have
+the permission "Workflows" (from the docs, not tested):
+
+| Path | GitHub | The risk |
+| ---- | ------ | -------- |
+| `.github/workflows/` | Refuses | None |
+| `.github/actions/`, `.github/CODEOWNERS` | Accepts | A workflow can run the action. The reviewers change |
+| `.gitattributes` | Accepts | `linguist-generated` hides the diff of a table from the curator. A photo can leave LFS |
+| `.gitmodules`, `.lfsconfig` | Accepts | A job can fetch files from another server |
+| A script that the CI runs | Accepts | The script runs with the secrets of the job |
+
+The sink also refuses a file that already exists, so nobody can replace a
+script. But a new file can be enough: `make` reads `makefile` before
+`Makefile`, and `pytest` loads each `conftest.py`. So `protected` must name
+each folder with code, and the files of this kind at the root. For eesd, this
+is `tools/*` and `Makefile`.
+
+Three rules for the project, in the docs of the library:
+
+- Never give the permission "Workflows" to the App.
+- Keep `allow` narrow. `*.csv` matches a CSV in each folder, `data/*.csv`
+  only the ones in `data/` and below. With the default `prepare`, it is the
+  list of the paths that a stranger can write.
+- A job that runs on `pull_request` gets `permissions: contents: read`, and
+  no secret that it does not need. Never use `pull_request_target`.
 
 ### How the library reads `base` and `taken`
 
@@ -672,6 +767,7 @@ await sink.propose("withdraw/251", make, title="Withdraw N_id 251", body=reason)
 - `Plan.rewrite_rows` leaves the placeholder row, so the number stays taken.
   `Plan.delete` removes the files.
 - `propose` can change rows of the base and delete files. `submit` can't.
+  The protected paths are the same for the two.
 - The branch starts with `withdraw/`, not `contrib/`. So it is not in the
   queue, it does not count in `max_open`, and nobody can edit it in the app.
   The refresh takes care of it.
@@ -680,17 +776,17 @@ await sink.propose("withdraw/251", make, title="Withdraw N_id 251", body=reason)
 
 In eesd, the workflow "Withdraw" stays. It runs a command of `mmw-data` that
 calls `propose`, in place of a push to the base branch. It uses the token of
-the GitHub App, like the refresh.
+the GitHub App, like the workflow of the refresh.
 
 ### The refresh of the open contributions
 
 Each contribution adds its rows at the end of the same file. So after a
 merge, git sees a conflict on all the others. A `merge=union` line in
-`.gitattributes` changes nothing on GitHub, and the "update branch" call
-answers 422 (tested by guilbep on 2026-12-15).
+`.gitattributes` changes nothing on GitHub.
 
-`refresh_all` in `refresh.py` repairs them, one after the other. For each
-open pull request with a prefix of the library:
+`refresh_one` in `refresh.py` repairs one of them. `refresh_all` calls it for
+each open one, the oldest first. The pull request must have a prefix of the
+library (`contrib/` or `withdraw/`). The steps:
 
 1. Compare three versions of each file: the merge base (the last commit that
    the two branches have in common), the head of the branch, and the head of
@@ -718,83 +814,59 @@ Rows are compared by id, not by line:
 | Changed or removed row | The same change | Nothing to do |
 | Changed or removed row | Another change  | Conflict |
 | A file that is not a table | The same path, with another content | Conflict |
-| Any change          | Other header rows  | Conflict |
+| Any change          | Other header rows, or another entry for this table in `.contrib.toml` | Conflict |
 
 On a conflict, the library writes nothing on the branch. It adds one comment
-on the pull request with the ids and the files, and goes to the next pull
-request. It does not write the same comment twice. The library can't guess
-the good value, so the owner or a curator edits the contribution, or a
-curator closes it.
+on the pull request with the ids and the files. It does not write the same
+comment twice. The library can't guess the good value, so the owner or a
+curator edits the contribution, or a curator closes it.
 
-`refresh_all` uses only the protocol `Repo`. A command calls it, and names
-the class of the host:
+### When the refresh runs
 
-```sh
-python -m enacit4r_contrib.refresh \
-  --host enacit4r_contrib.github:GitHubRepo \
-  --repo EPFL-ENAC/my-data --base main \
-  --table '{"path": "data/db.csv", "id_column": "N_id", "header_rows": 4}'
-```
+There are two speeds:
 
-The token is in `CONTRIB_TOKEN`. The exit code is 0 when each pull request
-was read, also with a conflict, and 1 when the host failed.
+| Speed | For | Who starts it | When |
+| ----- | --- | ------------- | ---- |
+| On demand | One contribution, the one that the curator reads or merges | The review page, with `POST /contributions/{number}/refresh`. With no review page, the curator starts the workflow "Refresh" by hand, with the number | At once |
+| In the background | All the others | The workflow, at each push to the base branch | 10 minutes after the last merge |
 
-The action `refresh/` only installs the library and runs this command with
-its inputs, one `--table` per line of `tables`. A GitLab CI job can run the
-same command. On GitHub, the data repository adds one workflow:
+On demand:
 
-```yaml
-name: Refresh
-on:
-  push:
-    branches: [main]
-  workflow_dispatch:
-concurrency:
-  group: refresh-${{ github.ref_name }}
-  cancel-in-progress: false
-permissions: {}
-jobs:
-  refresh:
-    runs-on: ubuntu-latest
-    environment: refresh
-    steps:
-      - uses: actions/create-github-app-token@v3
-        id: app
-        with:
-          client-id: ${{ vars.CONTRIB_APP_CLIENT_ID }}
-          private-key: ${{ secrets.CONTRIB_APP_PRIVATE_KEY }}
-      - uses: EPFL-ENAC/enacit4r-contrib/refresh@0.10.0
-        with:
-          token: ${{ steps.app.outputs.token }}
-          base: ${{ github.ref_name }}
-          tables: |
-            {"path": "data/ModernMasonryDatabase_EIA_Database.csv", "id_column": "N_id", "header_rows": 4}
-            {"path": "data/01_references/ModernMasonryDatabase_EIA_References.csv", "id_column": "Nref"}
-```
+- The review page calls the route when a curator opens a contribution. It
+  also has a button, for a merge that came in between. The backend already
+  has the token of the App, so this needs no workflow.
+- Only a curator can call the route. The owner does not need it, because an
+  edit works with a conflict too.
+- eesd has no review page in 0.10.0. The curator opens the tab "Actions",
+  chooses "Refresh" and types the number of the pull request.
+- The new commit starts the CI. If a check is required, the merge waits for
+  it. So refresh first, read during the CI, then approve and merge.
 
-The token:
+In the background:
 
-- It is a token of the GitHub App, the same App as the backend. The App
-  needs "Contents" and "Pull requests" in write.
-- With the default token of the workflow, the CI of the new commit waits for
-  a click on "Approve workflows to run".
-- The private key is in an environment `refresh` of the data repository,
-  open to the base branches only. Without this, a workflow on any branch can
-  read the key.
+- The workflow waits 10 minutes, then calls `refresh_all`. A new merge
+  cancels the run that waits, and the delay starts again. So ten merges in a
+  row make one pass.
+- A cancel in the middle is safe. A contribution changes in one step, when
+  its branch moves. Before this step nobody sees the new commit, and after it
+  the contribution is done. The next pass reads all of them again and does
+  the rest.
+- Two refreshes of the same contribution at the same time are safe too. The
+  branch never moves with force. So the second one starts again, and finds
+  nothing to do.
+- If there is a merge every 9 minutes all day, the pass waits until the
+  evening. This is fine, because the curator has the other speed.
 
-The cost, with N open contributions:
+The limit: during the delay, GitHub shows the other contributions as in
+conflict.
 
-- Each merge makes N commits and N CI runs at most. With 25 open
-  contributions that are merged one by one, this is 300 commits and 300 CI
-  runs. Put a `concurrency` group with `cancel-in-progress: true` on the CI
-  of the pull requests. Then a new refresh stops the old run.
-- A refresh needs about three requests that write. GitHub allows about 80
-  per minute and 500 per hour. So with 25 open contributions, 7 merges in
-  one hour reach the limit. Then the action stops with an error. The next
-  push or a manual start does the rest, because a contribution that is up to
-  date costs no write.
-- If the rules of the repository dismiss old approvals, a refresh can remove
-  an approval. Approve and merge in the same visit.
+- This is normal, and nobody has to repair it. The docs and the review page
+  must say it.
+- The "Update branch" button of GitHub does not help. It is not there when
+  there is a conflict, and its API call answers 422 (tested by guilbep on
+  2026-12-15).
+- GitHub runs no `pull_request` workflow on a pull request with a conflict.
+  So an edit during the delay gets its CI after the refresh.
 
 What an open editor sees: the refresh moves the branch, so the next save has
 an old `head_sha` and gets 409. The body says why:
@@ -809,6 +881,113 @@ an old `head_sha` and gets 409. The body says why:
 - `edited`: someone changed the contribution. The page says it, and the
   person must load it again.
 
+### The workflow of the refresh
+
+The functions use only the protocol `Repo`. A command calls them, and names
+the class of the host:
+
+```sh
+python -m enacit4r_contrib.refresh \
+  --host enacit4r_contrib.github:GitHubRepo \
+  --repo EPFL-ENAC/my-data --base main --number 42
+```
+
+Without `--number`, it refreshes all of them. The token is in
+`CONTRIB_TOKEN`. The exit code is 0 when each pull request was read, also
+with a conflict, and 1 when the host or `.contrib.toml` failed.
+
+The action `refresh/` only installs the library and runs this command. A
+GitLab CI job can run the same one. On GitHub, the data repository adds one
+workflow:
+
+```yaml
+name: Refresh
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      number:
+        description: The pull request to refresh now. Empty for all
+        type: number
+concurrency:
+  group: refresh-${{ github.ref_name }}-${{ inputs.number || 'all' }}
+  cancel-in-progress: true
+permissions: {}
+jobs:
+  refresh:
+    runs-on: ubuntu-latest
+    environment: refresh
+    steps:
+      - name: Wait for other merges
+        if: github.event_name == 'push'
+        run: sleep 600
+      - uses: actions/create-github-app-token@v3
+        id: app
+        with:
+          client-id: ${{ vars.CONTRIB_APP_CLIENT_ID }}
+          private-key: ${{ secrets.CONTRIB_APP_PRIVATE_KEY }}
+      - uses: EPFL-ENAC/enacit4r-contrib/refresh@0.10.0
+        with:
+          token: ${{ steps.app.outputs.token }}
+          base: ${{ github.ref_name }}
+          number: ${{ inputs.number }}
+```
+
+The number is in the group. So a run by hand for one contribution does not
+cancel the pass that waits, and the pass does not cancel it.
+
+Two ways to wait:
+
+| Way | Does it work? | Cost |
+| --- | ------------- | ---- |
+| A step with `sleep` | Yes. A cancel stops it in some seconds | The minutes of the runner |
+| The wait timer of the environment | Not for all. On the Free, Pro and Team plans, it is only for public repositories. It also delays the run by hand. Not sure that a new push cancels a run that waits | None |
+
+Recommendation: the step. A public repository, like the one of eesd, pays
+nothing for it. In a private one, a Linux minute costs $0.006. Only one run
+waits at a time, so a session of one hour costs about 75 minutes, less than
+50 cents.
+
+The delay is 10 minutes by default, and the project changes it in its
+workflow. A pass over 25 contributions is 75 requests that write. With 10
+minutes there are 6 passes per hour at most, so 450 requests, and GitHub
+allows about 500. With 5 minutes, a merge every 6 minutes goes over.
+
+The token:
+
+- It is a token of the GitHub App, the same App as the backend. The App
+  needs "Contents" and "Pull requests" in write.
+- With the default token of the workflow, the CI of the new commit waits for
+  a click on "Approve workflows to run".
+- The private key is in an environment `refresh` of the data repository,
+  open to the base branches only. Without this, a workflow on any branch can
+  read the key.
+
+### The cost of the refresh
+
+Each refresh is one commit, one CI run and three requests that write. A
+contribution that is up to date costs nothing. With 25 open contributions:
+
+| What the curator does | A pass at each merge, with no delay | Two speeds |
+| --------------------- | ----------------------------------- | ---------- |
+| Merges the 25, some minutes apart | 300 commits and CI runs | 24 |
+| Merges 10 of them, some minutes apart | 195 | 24: 9 on demand, then one pass for the last 15 |
+| Merges the 25, more than 12 minutes apart | 300 | 300, but over 5 hours |
+
+- Opening a contribution during the delay, without a merge, can add one
+  commit.
+- In one hour, the worst case is 450 requests that write, for the passes
+  alone. Without the delay, 7 merges in one hour reach the limit of 500.
+- If GitHub still stops the action, the run is red. The next push or a run by
+  hand does the rest.
+- Put a `concurrency` group with `cancel-in-progress: true` on the CI of the
+  pull requests. Then a new refresh stops the old run.
+- If the rules of the repository dismiss old approvals, a refresh can remove
+  an approval. Approve and merge in the same visit.
+
+### What is tested, and what to test before step (c)
+
 Tested:
 
 - By guilbep, on a private repository with one CSV and four pull requests:
@@ -818,14 +997,22 @@ Tested:
   git: the merge by id with four header rows, a withdrawal next to new rows,
   a conflict on a same id and on a same row, and the merge commit.
 
-Not tested:
+To test before [step (c)](#work-split) starts, in this order. guilbep can do
+it, because he has a test repository. The GitHub App must be installed on it.
 
-- A push with the token of the GitHub App, so that the CI runs on the new
-  commit. The docs of GitHub say that it works.
-- A base branch with a changed workflow file. GitHub can ask the App for the
-  permission "Workflows".
-- The approvals after a refresh.
-- The limits of GitHub with 25 open contributions.
+1. A push with the token of the GitHub App. Add a commit on the branch of an
+   open pull request, and look if the CI runs with no click. The choice of an
+   action rests on this. The docs of GitHub say that it works. In the data
+   repository of eesd, the CI runs on the pull requests that the App opens,
+   but nobody looked at a second commit. If it fails, stop and write it here.
+   The refresh on demand uses the same token, so it has the same problem.
+2. A refresh when the base branch has a changed workflow file. GitHub can ask
+   the App for the permission "Workflows". If it does, don't give it. Write
+   it here, because it changes the design.
+3. A push during the `sleep` cancels the run, and a run by hand with a number
+   does not.
+4. The approvals after a refresh.
+5. The limits of GitHub with 25 open contributions.
 
 ### Edit an open contribution
 
@@ -839,7 +1026,8 @@ Not tested:
 4. Take the files to keep from the branch (see below). Run the caps and the
    validator on the full bundle.
 5. Call `prepare`. Here `base` is the merge base and not the head of the
-   base branch. Else the rows of other people are in the diff. `taken.base`
+   base branch. Else the rows of other people are in the diff. So an edit
+   also works when GitHub shows a conflict. `taken.base`
    has the ids of the head of the base branch, so a new id can't be one that
    was merged since.
 6. Commit the result with `commit_on_branch`. It raises `BranchMoved` too,
@@ -1006,6 +1194,7 @@ it changes to Keycloak. If some stay, a curator can still edit them.
 
 - The validators, the rules of the data, and `prepare` when the ids or the
   file names need one.
+- `.contrib.toml` in the data repository, and the patterns of `protected`.
 - The sign-in and the roles, until the accounts are in the library.
 - The frontend: the editor, the review page, the admin page, keycloak-js.
 - The web versions of the photos, made in `prepare`. It can write temporary
@@ -1025,17 +1214,18 @@ it changes to Keycloak. If some stay, a curator can still edit them.
 | Module               | Extra      | Release | Job                                        |
 | -------------------- | ---------- | ------- | ------------------------------------------ |
 | `prepare.py`         | none       | 0.10.0, new | `Base`, `Taken`, `Changes`, `merge_tables` |
-| `refresh.py`         | none, the extra of the host for the command | 0.10.0, new | The refresh of the open contributions |
+| `refresh.py`         | none, the extra of the host for the command | 0.10.0, new | The refresh of one contribution, or of all |
 | `ids.py`             | none, the extra of the host for the command | 0.10.0, new | A number that is used twice |
+| `command.py`         | none       | 0.10.0, new | What the two commands share: `--host`, `--repo`, `--base`, `--number` |
 | `caps.py`            | none       | 0.10.0, new | The size of a CSV, of a photo, of the list of issues |
 | `curation.py`        | none       | 0.10.0, new | The routes of the review page          |
 | `ingest.py`          | none       | 0.10.0, changed | `Plan` without a checkout          |
-| `sinks.py`           | none       | 0.10.0, changed | `prepare`, the edit, `propose`     |
-| `tables.py`          | none       | 0.10.0, changed | `header_rows`, `added_rows`, `merge_table` |
+| `sinks.py`           | none       | 0.10.0, changed | `prepare`, the protected paths, the edit, `propose` |
+| `tables.py`          | none       | 0.10.0, changed | `.contrib.toml`, `header_rows`, `added_rows`, `merge_table` |
 | `contributions.py`, `trailers.py` | none | 0.10.0, changed | Read one contribution, the owner |
 | `repo.py`, `github.py`, `testing.py` | `github` for `github.py` | 0.10.0, changed | The protocol of the git host: more reads, and the merge commit |
 | `pipeline.py`, `api.py`, `bundle.py` | none | 0.10.0, changed | `Person`, the caps, the route of the edit, the kept files |
-| `lfs.py`             | `github`   | 0.10.0, changed | Read an object                     |
+| `lfs.py`             | `lfs`, also in `github` | 0.10.0, changed | Read an object        |
 | `account.py`, `testing_accounts.py` | none | After the test, new | The types of the accounts, and the fakes |
 | `keycloak.py`        | `keycloak` | After the test, new | The users of `enacit4r-auth` as `Account` |
 | `roles.py`, `admin.py` | none     | After the test, new | The role of an account, and its routes |
@@ -1047,7 +1237,7 @@ it changes to Keycloak. If some stay, a curator can still edit them.
 ```python
 from fastapi import Depends, FastAPI
 
-from enacit4r_contrib import Person, Pipeline, TableMerge, contribution_router
+from enacit4r_contrib import Person, Pipeline, contribution_router
 from enacit4r_contrib.curation import curation_router
 from enacit4r_contrib.github import GitHubRepo
 from enacit4r_contrib.sinks import PullRequestSink
@@ -1058,8 +1248,13 @@ repo = GitHubRepo(
     private_key=private_key,
     installation_id=installation_id,
 )
-tables = [TableMerge("data/db.csv", id_column="N_id", header_rows=4)]
-sink = PullRequestSink(repo, base="main", tables=tables, prepare=prepare, lfs=lfs)
+sink = PullRequestSink(
+    repo,
+    base="main",
+    prepare=prepare,
+    protected=["tools/*", "Makefile"],
+    lfs=lfs,
+)
 
 
 async def identity(user=Depends(my_sign_in)) -> Person | None:
@@ -1077,13 +1272,12 @@ app.include_router(
         background=True,
     )
 )
-app.include_router(
-    curation_router(repo, tables, base="main", identity=identity, lfs=lfs)
-)
+app.include_router(curation_router(repo, base="main", identity=identity, lfs=lfs))
 ```
 
-`GitHubRepo` is the only name of a git host here. `prepare` and `identity`
-are optional. Use `background=True` when a project
+`GitHubRepo` is the only name of a git host here. The tables are not here,
+they are in [`.contrib.toml`](#the-list-of-the-tables). `prepare`,
+`protected` and `identity` are optional. Use `background=True` when a project
 sends photos, because `submit` can take minutes.
 
 ### `repo.py`
@@ -1184,6 +1378,7 @@ class Base(Protocol):
 
     sha: str
     paths: Mapping[str, str]  # path -> blob sha
+    tables: Sequence[TableMerge]  # `.contrib.toml` at this commit
 
     async def read(self, path: str) -> bytes:
         """Raise FileNotFoundError."""
@@ -1211,12 +1406,13 @@ class Changes:
 Prepare = Callable[[Bundle, Base, Taken], Awaitable[Changes]]
 
 
-def merge_tables(tables: Sequence[TableMerge]) -> Prepare:
+async def merge_tables(bundle: Bundle, base: Base, taken: Taken) -> Changes:
     """The default: the rows at the end of the tables, the files as they are."""
 
 
 class FolderBase:
-    """A `Base` on a checkout, for tests. `sha` is empty."""
+    """A `Base` on a checkout, for tests. `sha` is empty. The folder has a
+    `.contrib.toml` too."""
 
     def __init__(self, folder: Path) -> None: ...
 
@@ -1266,6 +1462,8 @@ class Plan:
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 
+TABLES_FILE = ".contrib.toml"
+
 
 @dataclass(frozen=True)
 class TableMerge:
@@ -1288,6 +1486,11 @@ class TableConflict(TableError):
     """The two sides changed the same thing. `ids` is empty for the header."""
 
     ids: list[str]
+
+
+def read_tables(data: bytes) -> list[TableMerge]:
+    """The content of `.contrib.toml`. Raise `TableError` when there is no table,
+    an unknown key, or the same path twice."""
 
 
 def added_rows(head: bytes, base: bytes, table: TableMerge) -> AddedRows: ...
@@ -1381,9 +1584,8 @@ from datetime import date
 from enacit4r_contrib.issues import Report
 from enacit4r_contrib.lfs import LfsStore
 from enacit4r_contrib.pipeline import Bundle, Contributor, Person, Receipt
-from enacit4r_contrib.prepare import Base, Changes, Prepare, Taken
+from enacit4r_contrib.prepare import Base, Changes, Prepare, Taken, merge_tables
 from enacit4r_contrib.repo import Repo
-from enacit4r_contrib.tables import TableMerge
 
 
 @dataclass(frozen=True)
@@ -1398,16 +1600,16 @@ class PullRequestSink:
         repo: Repo,
         *,
         base: str,
-        tables: Sequence[TableMerge],
-        prepare: Prepare | None = None,
+        prepare: Prepare = merge_tables,
+        protected: Sequence[str] = (),
         branch_prefix: str = "contrib/",
         reviewers: Sequence[str] | Callable[[], Awaitable[Sequence[str]]] = (),
         title: str = "Data contribution",
         today: Callable[[], date] = date.today,
         lfs: LfsStore | None = None,
     ) -> None:
-        """tables: one at least, each with its own path.
-        prepare=None: `merge_tables(tables)`."""
+        """protected: patterns of paths that `submit`, `update` and `propose`
+        refuse. A path with a part that starts with a dot is always refused."""
 
     async def submit(
         self,
@@ -1441,7 +1643,8 @@ class PullRequestSink:
         body: str = "",
     ) -> PullReceipt:
         """A pull request that is not a contribution, like a withdrawal. Raise
-        ValueError when `branch` starts with `branch_prefix`."""
+        `Refused` for a protected path, and ValueError when `branch` starts with
+        `branch_prefix`."""
 
     async def open_count(self, person_id: str | None = None) -> int: ...
 ```
@@ -1451,7 +1654,7 @@ class PullRequestSink:
 ### `contributions.py` and `curation.py`
 
 ```python
-from collections.abc import Awaitable, Callable, Sequence
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 
 from fastapi import APIRouter
@@ -1459,7 +1662,7 @@ from fastapi import APIRouter
 from enacit4r_contrib.lfs import LfsStore
 from enacit4r_contrib.pipeline import Person
 from enacit4r_contrib.repo import Contribution, PullFile, Repo
-from enacit4r_contrib.tables import AddedRows, TableMerge
+from enacit4r_contrib.tables import AddedRows
 
 
 class NotAContribution(Exception):
@@ -1484,12 +1687,7 @@ async def get_contribution(
 
 
 async def read_contribution(
-    repo: Repo,
-    number: int,
-    tables: Sequence[TableMerge],
-    *,
-    base: str,
-    branch_prefix: str = "contrib/",
+    repo: Repo, number: int, *, base: str, branch_prefix: str = "contrib/"
 ) -> ContributionDetail: ...
 
 
@@ -1499,7 +1697,6 @@ def is_owner(contribution: Contribution, person: Person) -> bool:
 
 def curation_router(
     repo: Repo,
-    tables: Sequence[TableMerge],
     *,
     base: str,
     identity: Callable[..., Awaitable[Person | None]],
@@ -1518,11 +1715,17 @@ signature, and now leaves out a pull request from a fork.
 | `GET /contributions`                       | `curator`        | The open contributions, newest first, kept for 60 seconds. `?fresh=true` skips the cache |
 | `GET /contributions/{number}`              | Owner, `curator` | The `ContributionDetail`, `head_sha` and `mine` |
 | `GET /contributions/{number}/files/{path}` | Owner, `curator` | One file that the pull request adds, read from LFS if necessary. Any other path gives 404 |
+| `POST /contributions/{number}/refresh`     | `curator`        | Calls `refresh_one` and waits for it. Gives a `Refreshed`: `outcome`, `head_sha` and `issues` |
 
 A visitor gets 401, and a person without the right gets 403. The detail is
 kept for 10 minutes, with the head sha as key, so a new commit makes a new
 entry. Use `{number:int}` in the paths. Then `/contributions/jobs/{job}` of
 `contribution_router` still works.
+
+The refresh answers 200 for each `outcome`, also for a conflict, because the
+page must show the issues. It has no body. It takes some seconds, so it needs
+no job. A withdrawal is not a contribution, so the route gives 404 for it.
+The curator uses the workflow for this one.
 
 `LfsStore` gets one method, `download(pointer: bytes) -> AsyncIterator[bytes]`.
 
@@ -1555,7 +1758,7 @@ No new argument. `identity` now gives a `Person`, and it adds one route:
 `POST /contributions` also answers 422 for `Refused`. In 0.9.0, a duplicate
 id that only the sink saw was a 502.
 
-### `refresh.py`, `ids.py` and `caps.py`
+### `refresh.py`, `ids.py`, `command.py` and `caps.py`
 
 ```python
 from collections.abc import Sequence
@@ -1565,7 +1768,8 @@ from typing import Literal
 from enacit4r_contrib.issues import Issue
 from enacit4r_contrib.pipeline import Bundle
 from enacit4r_contrib.repo import Repo
-from enacit4r_contrib.tables import TableMerge
+
+PREFIXES = ("contrib/", "withdraw/")
 
 
 @dataclass(frozen=True)
@@ -1576,19 +1780,20 @@ class Refreshed:
     issues: Sequence[Issue] = ()
 
 
+async def refresh_one(
+    repo: Repo, number: int, *, base: str, prefixes: Sequence[str] = PREFIXES
+) -> Refreshed:
+    """In `refresh.py`. Raise `NotAContribution` when it is closed, from a fork,
+    or with another prefix."""
+
+
 async def refresh_all(
-    repo: Repo,
-    tables: Sequence[TableMerge],
-    *,
-    base: str,
-    prefixes: Sequence[str] = ("contrib/", "withdraw/"),
+    repo: Repo, *, base: str, prefixes: Sequence[str] = PREFIXES
 ) -> list[Refreshed]:
-    """In `refresh.py`. One after the other."""
+    """In `refresh.py`. `refresh_one` for each open one, the oldest first."""
 
 
-async def used_twice(
-    repo: Repo, number: int, tables: Sequence[TableMerge], *, base: str
-) -> list[Issue]:
+async def used_twice(repo: Repo, number: int, *, base: str) -> list[Issue]:
     """In `ids.py`. The ids of this pull request that the base branch or an
     older open contribution has."""
 
@@ -1614,16 +1819,33 @@ def cut_issues(issues: Sequence[Issue], caps: Caps) -> list[Issue]: ...
 The two actions, `refresh/` and `check-ids/`, are composite. They only run
 `python -m enacit4r_contrib.refresh` and `python -m enacit4r_contrib.ids`
 with `uv`, from the version of the library that the workflow names. The two
-commands take the same `--host`, `--repo`, `--base` and `--table`, and `ids`
-takes `--number` too. `ids` prints the numbers and exits with 1 when one is
-used twice. They need no checkout of the data repository. `check-ids` runs
-on `pull_request` with the default token, which only reads.
+commands take the same `--host`, `--repo`, `--base` and `--number`, read by
+`command.py`. `ids` always needs a number, and `refresh` takes all the
+contributions without it. `ids` prints the numbers and exits with 1 when one
+is used twice. They need no checkout of the data repository. `check-ids`
+runs on `pull_request` with the default token, which only reads.
 
 `--host` is a path to import, `module:Class`. So `refresh.py` and `ids.py`
 don't name GitHub. Only `action.yml` does.
 
-The list of tables is in two places, the backend and the workflow. The two
-must be the same.
+No command and no workflow has a list of tables. They read `.contrib.toml`
+on the base branch.
+
+### The extra `lfs`
+
+`lfs.py` needs only `httpx2`, but today this package is in the extra
+`github`. It gets its own extra:
+
+```toml
+[project.optional-dependencies]
+lfs = ["httpx2>=2.16,<3"]
+```
+
+- The extra `github` keeps `httpx2`. So a project on GitHub changes nothing.
+- A project on another host installs `enacit4r-contrib[lfs]`. It gets
+  `LfsStore` with no GitHub package. One day, it also takes the extra of its
+  own host class.
+- A project with no photos in LFS does not need it.
 
 ### Wire the accounts, after the Keycloak test
 
@@ -1647,7 +1869,7 @@ roles = Roles(accounts.account, accounts, permissions=repo, is_academic=is_acade
 app.include_router(account_router(roles, accounts))
 app.include_router(admin_router(roles, accounts), prefix="/admin")
 app.include_router(contribution_router(pipeline, allow=allow, identity=roles.person))
-app.include_router(curation_router(repo, tables, base="main", identity=roles.person))
+app.include_router(curation_router(repo, base="main", identity=roles.person))
 ```
 
 ### `account.py`, the shared types
@@ -2062,8 +2284,8 @@ It goes away with the roles.
 | ------------------------------------------------------------- | ----------------------------------------------------------- |
 | The actions `ingest/` and `withdraw/` are gone                | Remove the ingest workflow, and open a pull request in the withdraw one. Add "Refresh", and `check-ids` for a counter |
 | `GitHubPRSink` is now `PullRequestSink`                       | Change the name. It works for each git host                 |
-| `GitHubPRSink(folder=...)` and the `submissions/` mode are gone | Give `tables=[...]`, and a `prepare` if necessary          |
-| `GitHubPRSink(table=t)`                                       | `tables=[t]`                                                |
+| `GitHubPRSink(folder=...)` and the `submissions/` mode are gone | Write `.contrib.toml`, and a `prepare` if necessary        |
+| `GitHubPRSink(table=t)`                                       | Write the table in `.contrib.toml`, in the data repository  |
 | `Plan` takes paths of the repository and writes nothing       | `return await plan.changes(base)`                           |
 | `Plan.apply`, `check` and `remove`, `read_folder` and `run` are gone | `FolderBase` for the tests. Write your own command line |
 | `csv_lines` takes bytes                                       | Give the content, not the path                              |
@@ -2071,6 +2293,7 @@ It goes away with the roles.
 | With `identity`, a visitor can't send a contribution          | Leave `identity` out to let visitors send                   |
 | With `identity`, a custom sink gets `person`                  | Add `person=None` to its `submit`                           |
 | The sink refuses a file that exists on the base branch        | Give a new name to the file                                 |
+| The sink refuses a path with a part that starts with a dot    | Nothing for data. Add `protected` for the folders with code |
 | A custom `Repo` class                                         | Add the new methods of `repo.py`, and `PullInfo.fork`       |
 | `TableError` and `DuplicateIds` from `GitHubPRSink.submit`    | Catch `Refused`. `merge_rows` still raises them             |
 | `merge_rows` keeps the bytes of the old rows                  | Nothing. The BOM and the quotes stay                        |
@@ -2078,7 +2301,8 @@ It goes away with the roles.
 | `open_contributions` leaves out the forks                     | Nothing                                                     |
 
 An open pull request with a `submissions/` folder must be merged or closed
-before the upgrade. The old actions still work with their old tag.
+before the upgrade. The old actions still work with their old tag. Merge
+`.contrib.toml` in the data repository before the new backend starts.
 
 ### Breaking changes from 0.10.0 to 1.0.0
 
@@ -2152,39 +2376,109 @@ the two uses two routers, each one with its own `Pipeline`.
 
 Code is in `enacit4r_contrib/`, tests in `tests/`, docs in `docs/`.
 
-### 0.10.0: `feat/pr-first`
+### 0.10.0: three steps
 
-One branch, and it needs no account module. Its first commit has the new
-types and signatures of section 7. In this commit, `caps.py` and `ids.py` do
-nothing yet: `check_caps` and `used_twice` give an empty list, and
-`cut_issues` gives the same list back. `Pipeline` already calls the two of
-`caps.py`. Push this commit early, so guilbep can start.
+One pull request is too big to review. So there are three branches, one after
+the other. Each one starts from `main` when the one before is merged, and has
+its own pull request. Nobody makes a tag before the end, so the projects on
+0.9.0 see nothing.
 
-| Who | Code | Tests | Docs |
-| --- | ---- | ----- | ---- |
-| `feat/pr-first` | `prepare.py`, `refresh.py`, `curation.py`, `ingest.py`, `sinks.py`, `tables.py`, `contributions.py`, `trailers.py`, `repo.py`, `github.py`, `testing.py`, `pipeline.py`, `api.py`, `bundle.py`, `lfs.py`, `drafts.py` (only `person`), `__init__.py`, the action `refresh/`. Removes `ingest/` and `withdraw/` | `test_prepare.py`, `test_refresh.py`, `test_curation.py`, `test_ingest_lib.py`, `test_sinks.py`, `test_tables.py`, `test_contributions.py`, `test_trailers.py`, `test_github.py`, `test_testing.py`, `test_pipeline.py`, `test_api.py`, `test_background.py`, `test_bundle.py`, `test_lfs.py`, `test_memory.py`, `test_drafts.py`. Removes `test_ingest_action.py`, `test_withdraw_action.py` | `prepare.md` and `refresh.md` (new), `sinks.md`, `tables.md`, `curation.md`, `http-api.md`, `github-app.md`, `testing.md`, `sign-in.md` (only `identity`), `validators.md`, `index.md`, `getting-started.md`, `zensical.toml`. Removes `ingest.md`, `withdraw.md` |
-| guilbep, a pull request on top of it | The body of `caps.py` and `ids.py`, the action `check-ids/` | `test_caps.py`, `test_ids.py`, `test_eesd.py` | `counters.md` (new, with its line in the nav), `contribution-pipelines.md` |
-| The release commit, after the two | The version in `pyproject.toml` and `uv.lock` | None | `CHANGELOG.md`, `README.md`, `CLAUDE.md`, the version in the examples of the docs |
+| Step | Branch | What is in it | It starts when |
+| ---- | ------ | ------------- | -------------- |
+| (a)  | `feat/pr-first` | The protocol, `.contrib.toml`, `prepare`, `Plan`, the protected paths, `submit`, `propose`, `Person` | Now |
+| (b)  | `feat/pr-edit` | The edit, the read back, the routes of the review page, the kept files, LFS | (a) is on `main` |
+| (c)  | `feat/pr-refresh` | The refresh at two speeds, its action, its route | (b) is on `main`, and the tests 1 and 2 [before step (c)](#what-is-tested-and-what-to-test-before-step-c) pass |
+| guilbep | `feat/caps-and-ids` | The caps, the numbers used twice, the tests with the data of eesd | (a) is on `main`. It does not wait for (b) and (c) |
+| Release | `chore/release-0.10.0` | The version | The four are on `main` |
+
+After each step, `main` works:
+
+- After (a), it does what 0.9.0 does, with the real files. The other
+  contributions on the same table are in conflict after a merge, the same as
+  in 0.9.0 with `table=`.
+- After (b), people can also edit and read back.
+- After (c), the conflicts go away.
+
+The files of each step. Two steps can change the same file, because they are
+never open together. The files of guilbep are in no other list after (a).
+
+| Step | Code | Tests | Docs |
+| ---- | ---- | ----- | ---- |
+| (a)  | `prepare.py`, `command.py`, `caps.py` (empty functions), `ingest.py`, `tables.py` (all but `merge_table`), `sinks.py` (`submit`, `propose`), `repo.py`, `github.py` and `testing.py` (the reads, `create_branch_commit`, `fork`), `pipeline.py`, `bundle.py` (`source`), `contributions.py` (the forks, `submitter_id`), `trailers.py`, `api.py` (`Person`, `Refused`), `drafts.py` (only `person`), `__init__.py`. Removes `ingest/` and `withdraw/` | `test_prepare.py`, `test_command.py`, `test_ingest_lib.py`, `test_tables.py`, `test_sinks.py`, `test_github.py`, `test_testing.py`, `test_pipeline.py`, `test_bundle.py`, `test_contributions.py`, `test_trailers.py`, `test_api.py`, `test_background.py`, `test_drafts.py`, `test_memory.py`. Removes `test_ingest_action.py`, `test_withdraw_action.py` | `prepare.md` (new), `sinks.md`, `tables.md`, `testing.md`, `http-api.md`, `sign-in.md` (only `identity`), `validators.md`, `github-app.md`, `index.md`, `getting-started.md`, `curation.md`, `drafts.md` and `adopt.md` (only the dead links and the old names), `README.md`, `CLAUDE.md`, `zensical.toml`. Removes `ingest.md`, `withdraw.md` |
+| (b)  | `sinks.py` (`update`), `contributions.py` (`get_contribution`, `read_contribution`, `is_owner`), `curation.py` (the `GET` routes), `api.py` (`PUT`), `bundle.py` (`keep`), `repo.py`, `github.py` and `testing.py` (`commit_on_branch`), `lfs.py` (`download`), `__init__.py`, `pyproject.toml` and `uv.lock` (the extra `lfs`) | `test_curation.py`, `test_sinks.py`, `test_contributions.py`, `test_api.py`, `test_background.py`, `test_bundle.py`, `test_github.py`, `test_testing.py`, `test_lfs.py`, `test_memory.py` | `curation.md`, `http-api.md`, `sinks.md` |
+| (c)  | `refresh.py`, the action `refresh/`, `tables.py` (`merge_table`), `repo.py`, `github.py` and `testing.py` (`merge_commit`, `comment`), `curation.py` (the route of the refresh), `sinks.py` and `trailers.py` (`Refreshed-from`, the `reason` of the 409), `__init__.py` | `test_refresh.py`, `test_tables.py`, `test_github.py`, `test_testing.py`, `test_curation.py`, `test_sinks.py`, `test_trailers.py`, `test_api.py` | `refresh.md` (new), `curation.md`, `http-api.md`, `github-app.md`, `CLAUDE.md`, `zensical.toml` |
+| guilbep | The body of `caps.py`, `ids.py`, the action `check-ids/` | `test_caps.py`, `test_ids.py`, `test_eesd.py` | `counters.md` (new, with its line in the nav), `contribution-pipelines.md` |
+| Release | The version in `pyproject.toml` and `uv.lock` | None | `CHANGELOG.md`, the version in the examples of the docs |
+
+In step (a), `caps.py` does nothing yet: `check_caps` gives an empty list,
+and `cut_issues` gives the same list back. `Pipeline` already calls the two.
+So guilbep fills them and changes no other file.
+
+A step is done when `make lint`, `make test` and `make docs-build` pass, its
+docs pages are up to date, and it has tests for all of this:
+
+Step (a):
+
+- One contribution that adds rows to several tables, in one pull request.
+- A `prepare` that gives counter ids. Two uploads at the same time get two
+  numbers.
+- A table with four header rows keeps its BOM and the bytes of the old rows.
+- `.contrib.toml`: no file, an unknown key, and a table that does not exist
+  all give an error.
+- `submit` and `propose` refuse `.github/workflows/x.yml`,
+  `data/.gitattributes`, `.gitmodules` and a path of `protected`, also when
+  `prepare` gives them. Nothing is written.
+- `Plan` and a withdrawal with `propose`, with no checkout.
+- The memory does not grow with the upload.
+
+Step (b):
+
+- An edit by the owner, and by a curator with `Edited-by`. Another person
+  gets 403.
+- A branch that moved gives 409, a closed pull request or a fork 404.
+- A kept photo is not sent again, and gets its new name.
+- `update` refuses the protected paths too.
+- The read gives the new rows, the changed rows as a warning, and the photo
+  in place of its LFS pointer.
+- The owner is found by the id, and by the address for an old contribution.
+- `lfs.py` can be imported with the extra `lfs` alone.
+
+Step (c):
+
+- Two open contributions on one table. After the merge of the first one, the
+  refresh of the second one gives a branch with no conflict.
+- `refresh_one` and `refresh_all` write nothing when there is nothing to do.
+- A conflict writes one comment, and not a second one.
+- A pass that stops after one contribution, then a new pass: the result is
+  the same as with one full pass.
+- The branch moves during the refresh: it starts again from the new head.
+- A save after a refresh gets 409 with `refreshed`.
+- The route: 200 for a curator, 403 for the owner, 404 for a withdrawal.
+- The action runs on the test repository, by hand with a number and after a
+  merge.
 
 The points of guilbep:
 
 1. The caps of the Rust backend: `check_caps` and `cut_issues`.
 2. The numbers used twice: `used_twice` and the action `check-ids/`.
 3. `test_eesd.py`: a small copy of the two CSVs of eesd, with four header
-   rows and the names that appear twice, through `submit`, `update`, a
-   refresh and a withdrawal. If a signature does not fit, say it on the pull
-   request of `feat/pr-first`, and don't change the file.
-4. In the repositories of eesd: `prepare` and `withdraw` in `mmw-data`, the
-   validator that accepts a kept pointer, the workflows, and the backend
-   back to Python.
+   rows and the names that appear twice. `submit` and a withdrawal first,
+   then `update` when (b) is on `main`, and a refresh when (c) is. If a
+   signature does not fit, say it on the pull request of the open step, and
+   don't change the file.
+4. In the repositories of eesd: `.contrib.toml`, `prepare` and `withdraw` in
+   `mmw-data`, the validator that accepts a kept pointer, the workflows, and
+   the backend back to Python.
+
+He also runs the tests before step (c), on his test repository. He can start
+them now, because they need no code of the library.
 
 The review also offers `prepare`, the open ids, `header_rows` and `Plan`.
-They stay in `feat/pr-first`, because they touch the same files as the edit
-and the refresh.
+They stay in step (a), because the two next steps need them.
 
-Two docs pages are out of date. `feat/pr-first` fixes `validators.md` (the
-link to `contribution.py` is dead). guilbep fixes
-`contribution-pipelines.md` (the xlsx of eesd is gone).
+Two docs pages are out of date. Step (a) fixes `validators.md` (the link to
+`contribution.py` is dead). guilbep fixes `contribution-pipelines.md` (the
+xlsx of eesd is gone).
 
 ### After the Keycloak test: `feat/keycloak-accounts` and `feat/roles`
 
@@ -2257,6 +2551,13 @@ For OPS:
   [git trees](https://docs.github.com/en/rest/git/trees),
   [rate limits](https://docs.github.com/en/rest/using-the-rest-api/rate-limits-for-the-rest-api),
   [start a workflow from a workflow](https://docs.github.com/en/actions/how-tos/write-workflows/choose-when-workflows-run/trigger-a-workflow),
+  [events of a pull request](https://docs.github.com/en/actions/reference/workflows-and-actions/events-that-trigger-workflows#pull_request),
+  [concurrency](https://docs.github.com/en/actions/how-tos/write-workflows/choose-when-workflows-run/control-workflow-concurrency),
+  [cancel of a run](https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-cancellation),
+  [wait timer](https://docs.github.com/en/actions/reference/workflows-and-actions/deployments-and-environments#wait-timer),
+  [price of a minute](https://docs.github.com/en/billing/concepts/product-billing/github-actions),
+  [permissions of an App](https://docs.github.com/en/apps/creating-github-apps/registering-a-github-app/choosing-permissions-for-a-github-app),
+  [`linguist-generated`](https://docs.github.com/en/repositories/working-with-files/managing-files/customizing-how-changed-files-appear-on-github),
   [rules of a branch](https://docs.github.com/en/repositories/configuring-branches-and-merges-in-your-repository/managing-rulesets/available-rules-for-rulesets),
   [create-github-app-token](https://github.com/actions/create-github-app-token).
 - GitLab: [commits](https://docs.gitlab.com/api/commits/),
@@ -2266,6 +2567,7 @@ For OPS:
   [roles](https://docs.gitlab.com/user/permissions/),
   [project access tokens](https://docs.gitlab.com/user/project/settings/project_access_tokens/),
   [CI job token](https://docs.gitlab.com/ci/jobs/ci_job_token/),
+  [delayed jobs](https://docs.gitlab.com/ci/jobs/job_control/),
   [quick actions](https://docs.gitlab.com/user/project/quick_actions/),
   [OIDC provider](https://docs.gitlab.com/integration/openid_connect_provider/),
   and the source of the
