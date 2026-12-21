@@ -14,7 +14,7 @@ what it did in a public attribute:
 | ----------- | --------------------------------------------------------- |
 | `files`     | The default branch, as `path: bytes`. You can fill it.    |
 | `branches`  | Each branch that a commit made                            |
-| `commits`   | Each commit, with `branch`, `base`, `message`, `files`, `deletions` |
+| `commits`   | Each commit, with `sha`, `branch`, `base` or `head`, `message`, `files`, `deletions`. A merge commit also has `merge`, its second parent |
 | `pulls`     | Each pull request, with `title`, `body`, `url`, `open`, and `fork` if you set it |
 | `reviewers` | The reviewers for each pull request number                |
 | `deleted`   | The branches that the sink deleted                        |
@@ -25,6 +25,12 @@ what it did in a public attribute:
 `heads`. It raises `BranchMoved` when `head` is not `heads[branch]`.
 `update_pull_body` changes the body in `pulls`. `pull_files` gives
 the files of the branch that are not the same as in the base branch.
+
+`FakeRepo` also fakes the methods of the [refresh](refresh.md).
+`merge_commit` takes the files of the base commit, adds to `commits`
+and moves `heads`. It raises `BranchMoved` as `commit_on_branch` does.
+`comment` adds a comment to `comments`. After a refresh, `merge_base`
+gives the base commit of the merge, as GitHub does.
 
 `FakeRepo` also fakes the reads of the base branch: `head`, `tree`,
 `get_blob` and `merge_base`. Each commit keeps its files, so a `Base` at

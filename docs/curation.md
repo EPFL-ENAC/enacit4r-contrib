@@ -109,6 +109,7 @@ app.include_router(curation_router(repo, base="main", identity=identity, lfs=lfs
 | `GET /contributions`                       | A curator        | The open contributions, newest first           |
 | `GET /contributions/{number}`              | The owner, a curator | One contribution: its rows, files, `head_sha` and `mine` |
 | `GET /contributions/{number}/files/{path}` | The owner, a curator | One file that the contribution adds         |
+| `POST /contributions/{number}/refresh`     | A curator        | Refresh the contribution, and give the result  |
 
 A visitor gets 401, and a person without the right gets 403. A number
 that is not an open contribution gives 404, for example a closed pull
@@ -146,6 +147,34 @@ download (`Content-Disposition: attachment`).
 
 > Note: The two caches are in the memory of the process. Each replica
 > has its own caches.
+
+## Refresh one contribution
+
+After a merge, the other contributions on the same table are in
+conflict. `POST /contributions/{number}/refresh` repairs one of them at
+once, with a merge commit. Read [Refresh](refresh.md) for the rules.
+Call the route when a curator opens a contribution, and add a button
+for a merge that comes in between.
+
+Only a curator can call it. The owner does not need it, because an edit
+works with a conflict too. The route waits for the refresh, which takes
+some seconds. It answers 200 for each result, also for a conflict,
+because the page must show the issues:
+
+```json
+{ "number": 42, "outcome": "refreshed", "head_sha": "9f2c...", "issues": [] }
+```
+
+| `outcome`   | What the page does                                     |
+| ----------- | ------------------------------------------------------ |
+| `current`   | Nothing. The contribution is up to date               |
+| `refreshed` | Read the contribution again: it has a new `head_sha`  |
+| `conflict`  | Show `issues`: the files and the ids in conflict      |
+| `moved`     | Someone edits the branch now. Try again later         |
+
+A withdrawal is not a contribution, so the route gives 404 for it. Use
+the workflow for a withdrawal. After `refreshed`, the route clears the
+list in memory, because the list has the old `head_sha`.
 
 ## Read more about one pull request
 
