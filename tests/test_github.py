@@ -677,3 +677,29 @@ async def test_a_blob_is_not_sent_again(repo):
     assert git.tree["tree"] == [
         {"path": "new-name.jpg", "mode": "100644", "type": "blob", "sha": "s1"}
     ]
+
+
+async def test_commit_on_branch_takes_a_blob_and_a_path(repo, tmp_path):
+    async def update_ref(owner, name, *, ref, data):
+        pass
+
+    repo._gh.rest.git.async_update_ref = update_ref
+    (tmp_path / "t.csv").write_bytes(b"id\n1\n")
+    files = {"photos/2.jpg": Blob("s1"), "t.csv": tmp_path / "t.csv"}
+    sha = await repo.commit_on_branch("contrib/x", "p", files, "m")
+    git = repo._gh.rest.git
+    assert sha == "new-commit" and git.blobs == {}
+    assert git.tree["tree"] == [
+        {"path": "photos/2.jpg", "mode": "100644", "type": "blob", "sha": "s1"},
+        {"path": "t.csv", "mode": "100644", "type": "blob", "content": "id\n1\n"},
+    ]
+
+
+async def test_get_pull_of_an_unknown_number_raises_lookup_error(repo):
+    class Pulls(FakeReadPulls):
+        async def async_get(self, owner, repo, number):
+            raise failed(404)
+
+    repo._gh.rest.pulls = Pulls(0)
+    with pytest.raises(LookupError):
+        await repo.get_pull(4)

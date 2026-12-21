@@ -5,10 +5,19 @@ from pathlib import Path
 
 import pytest
 
-from enacit4r_contrib import Contributor, Issue, Person, Refused, Report
-from enacit4r_contrib.bundle import FileBundle, source
+from enacit4r_contrib import (
+    Contributor,
+    Issue,
+    NotAContribution,
+    NotAllowed,
+    Person,
+    Refused,
+    Report,
+)
+from enacit4r_contrib.bundle import FileBundle, kept_files, source
 from enacit4r_contrib.ingest import IngestError, Plan, next_number
-from enacit4r_contrib.prepare import Changes
+from enacit4r_contrib.prepare import Changes, merge_tables
+from enacit4r_contrib.repo import Blob, BranchMoved, blob_sha
 from enacit4r_contrib.sinks import PullReceipt, PullRequestSink, build_pr_body, slug
 from enacit4r_contrib.tables import TableError
 from enacit4r_contrib.testing import FakeRepo
@@ -610,3 +619,329 @@ async def test_a_table_can_not_be_in_lfs():
     with pytest.raises(TableError, match="Git LFS"):
         await sink(repo, lfs=Lfs()).submit(BUNDLE, ADA, EMPTY)
     assert nothing_written(repo)
+
+
+# The edit of an open contribution.
+
+OWNER = Person("ada-1", "Ada Lovelace", "ada@example.org")
+CURATOR = Person("carl-1", "Carl", "carl@example.org", curator=True)
+EVE = Person("eve-1", "Eve", "eve@example.org")
+PHOTO = b"\xff\xd8 a photo"
+
+
+async def no_issue(bundle):
+    return EMPTY
+
+
+async def opened(repo, bundle=BUNDLE, person=OWNER, **kwargs):
+    s = sink(repo, **kwargs)
+    return s, await s.submit(bundle, ADA, EMPTY, person=person)
+
+
+def edit(s, receipt, bundle, person=OWNER, *, check=no_issue, **kwargs):
+    return s.update(
+        receipt.number, receipt.head_sha, bundle, person, check=check, **kwargs
+    )
+
+
+def tree(repo, receipt):
+    return repo.branches[repo.pulls[receipt.number - 1]["branch"]]
+
+
+async def test_the_owner_edits_a_contribution():
+    repo = fake()
+    s, first = await opened(repo)
+    report, receipt = await edit(
+        s, first, {"data/a.csv": b"id\n1\n2\n", "notes.md": b"new"}
+    )
+    assert report == EMPTY
+    branch = repo.pulls[0]["branch"]
+    assert receipt == PullReceipt(first.id, first.url, 1, repo.heads[branch])
+    assert receipt.head_sha != first.head_sha
+    # The rows of the base and the row 1 of this contribution stay, 2 is new.
+    assert tree(repo, receipt)["data/a.csv"] == b"id\n0\n1\n2\n"
+    commit = repo.commits[-1]
+    assert commit["files"] == {"data/a.csv": b"id\n0\n1\n2\n", "notes.md": b"new"}
+    assert commit["deletions"] == ["readme.md"]
+    assert parse_trailers(commit["message"]) == {
+        SUBMITTED_BY: ["Ada Lovelace <ada@example.org>"],
+        SUBMITTER_ID: ["ada-1"],
+        INSTITUTION: ["EPFL"],
+    }
+    body = repo.pulls[0]["body"]
+    assert body.startswith("## Contributor") and "notes.md" in body
+    assert "readme.md" not in body and body.count("<details>") == 1
+
+
+async def test_a_curator_edits_with_edited_by():
+    repo = fake()
+    s, first = await opened(repo)
+    await edit(s, first, {"data/a.csv": b"id\n1\n"}, CURATOR)
+    trailers = parse_trailers(repo.commits[-1]["message"])
+    assert trailers["Edited-by"] == ["Carl <carl@example.org>"]
+    assert trailers[SUBMITTER_ID] == ["ada-1"]
+
+
+@pytest.mark.parametrize(
+    "person",
+    [
+        EVE,
+        Person("ada-1", contributor=False),  # the owner who can't contribute now
+        Person("other", email="ada@example.org"),  # the id wins over the address
+    ],
+)
+async def test_another_person_can_not_edit(person):
+    repo = fake()
+    s, first = await opened(repo)
+    with pytest.raises(NotAllowed):
+        await edit(s, first, BUNDLE, person)
+    assert len(repo.commits) == 1
+
+
+async def test_the_owner_of_an_old_contribution_is_found_by_the_address():
+    repo = fake()
+    s, first = await opened(repo, person=None)
+    for person in (
+        Person("x-1", email="ADA@example.org"),
+        Person("x-1", email="a@x.org", other_emails=["ada@example.org"]),
+    ):
+        _, receipt = await edit(s, first, {"data/a.csv": b"id\n1\n"}, person)
+        first = receipt
+    assert SUBMITTER_ID not in parse_trailers(repo.commits[-1]["message"])
+    with pytest.raises(NotAllowed):
+        await edit(s, first, BUNDLE, EVE)
+
+
+async def test_a_branch_that_moved_gives_branch_moved_with_the_new_head():
+    repo = fake()
+    s, first = await opened(repo)
+    branch = repo.pulls[0]["branch"]
+    await repo.commit_on_branch(branch, first.head_sha, {"x.md": b"x"}, "by hand")
+    with pytest.raises(BranchMoved) as e:
+        await edit(s, first, BUNDLE)
+    assert (e.value.reason, e.value.head_sha) == ("edited", repo.heads[branch])
+    assert len(repo.commits) == 2
+
+
+async def test_a_branch_that_moves_during_the_edit_gives_branch_moved():
+    repo = fake()
+    s, first = await opened(repo)
+    branch = repo.pulls[0]["branch"]
+
+    async def moves(bundle, base, taken):
+        await repo.commit_on_branch(branch, repo.heads[branch], {"x": b"x"}, "m")
+        return await merge_tables(bundle, base, taken)
+
+    s.prepare = moves
+    with pytest.raises(BranchMoved) as e:
+        await edit(s, first, BUNDLE)
+    assert e.value.head_sha == repo.heads[branch]
+
+
+@pytest.mark.parametrize("case", ["closed", "fork", "unknown", "withdrawal", "base"])
+async def test_only_an_open_contribution_can_be_edited(case):
+    repo = fake()
+    s, first = await opened(repo)
+    if case == "closed":
+        repo.pulls[0]["open"] = False
+    elif case == "fork":
+        repo.pulls[0]["fork"] = True
+    elif case == "unknown":
+        first = PullReceipt("x", "", 9, first.head_sha)
+    elif case == "withdrawal":
+        make = gives({"data/refs.csv": b"Nref,doi\n1,\n"})
+        first = await s.propose("withdraw/1", lambda b, t: make(None, b, t), title="W")
+    else:
+        repo.pulls[0]["base"] = "dev"
+    with pytest.raises(NotAContribution):
+        await edit(s, first, BUNDLE)
+
+
+async def photo_per_row(bundle, base, taken):
+    """The rows of data/a.csv, and photo.jpg named after the last id."""
+    changes = await merge_tables({"data/a.csv": bundle["data/a.csv"]}, base, taken)
+    last = bundle["data/a.csv"].split()[-1].decode()
+    return Changes({**changes.files, f"photos/{last}.jpg": source(bundle, "photo.jpg")})
+
+
+async def test_a_kept_photo_is_not_sent_again_and_gets_its_new_name():
+    repo = fake()
+    bundle = {"data/a.csv": b"id\n1\n", "photo.jpg": PHOTO}
+    s, first = await opened(repo, bundle, prepare=photo_per_row)
+    assert tree(repo, first)["photos/1.jpg"] == PHOTO
+    given, seen = {}, []
+    commit = repo.commit_on_branch
+
+    async def recording(branch, head, files, message, **kwargs):
+        given.update(files)
+        return await commit(branch, head, files, message, **kwargs)
+
+    async def check(bundle):
+        seen.append((bundle["photo.jpg"], dict(kept_files(bundle))))
+        return EMPTY
+
+    repo.commit_on_branch = recording
+    _, receipt = await edit(
+        s,
+        first,
+        {"data/a.csv": b"id\n2\n"},
+        check=check,
+        keep={"photo.jpg": "photos/1.jpg"},
+    )
+    blob = Blob(blob_sha(PHOTO))
+    assert seen == [(PHOTO, {"photo.jpg": blob})]  # the validator reads it
+    assert given["photos/2.jpg"] == blob
+    assert tree(repo, receipt)["photos/2.jpg"] == PHOTO
+    assert "photos/1.jpg" not in tree(repo, receipt)
+    assert repo.commits[-1]["deletions"] == ["photos/1.jpg"]
+
+
+async def test_a_photo_kept_at_its_path_is_not_in_the_commit():
+    repo = fake()
+    s, first = await opened(repo, {"data/a.csv": b"id\n1\n", "photo.jpg": PHOTO})
+    await edit(s, first, {"data/a.csv": b"id\n1\n3\n"}, keep={"photo.jpg": "photo.jpg"})
+    commit = repo.commits[-1]
+    assert set(commit["files"]) == {"data/a.csv"} and commit["deletions"] == []
+
+
+async def test_a_file_that_is_not_in_files_or_keep_leaves_the_pull_request():
+    repo = fake()
+    bundle = {"data/a.csv": b"id\n1\n", "data/refs.csv": b"Nref,doi\n2,y\n"}
+    s, first = await opened(repo, {**bundle, "photo.jpg": PHOTO})
+    _, receipt = await edit(s, first, {"data/a.csv": b"id\n1\n"})
+    files = tree(repo, receipt)
+    assert "photo.jpg" not in files
+    # A table that the edit does not give gets back the rows of the base.
+    assert files["data/refs.csv"] == repo.files["data/refs.csv"]
+
+
+@pytest.mark.parametrize(
+    "keep,sent,issue",
+    [
+        (
+            {"p.jpg": "data/a.csv"},
+            {},
+            "This file is not one that the contribution adds",
+        ),
+        (
+            {"p.jpg": "tools/load.py"},
+            {},
+            "This file is not one that the contribution adds",
+        ),
+        ({"p.jpg": "nope.jpg"}, {}, "This file is not one that the contribution adds"),
+        (
+            {"photo.jpg": "photo.jpg"},
+            {"photo.jpg": b"x"},
+            "This file is sent and kept at the same time",
+        ),
+        ({"../p.jpg": "photo.jpg"}, {}, "This path is not valid"),
+    ],
+)
+async def test_a_kept_file_must_be_one_that_the_contribution_adds(keep, sent, issue):
+    repo = fake()
+    s, first = await opened(repo, {"data/a.csv": b"id\n1\n", "photo.jpg": PHOTO})
+    bundle = {"data/a.csv": b"id\n1\n", **sent}
+    assert (await refused(edit(s, first, bundle, keep=keep)))[0][1] == issue
+    assert len(repo.commits) == 1
+
+
+@pytest.mark.parametrize("path", PROTECTED)
+async def test_update_refuses_a_protected_path(path):
+    repo = fake()
+    s, first = await opened(repo)
+    s.protected = ["tools/*", "makefile"]
+    s.prepare = gives({"data/a.csv": b"id\n0\n1\n", path: b"x"})
+    assert await refused(edit(s, first, BUNDLE)) == [(path, "This path is protected")]
+    assert len(repo.commits) == 1
+
+
+async def test_an_edit_with_errors_writes_nothing():
+    repo = fake()
+    s, first = await opened(repo)
+
+    async def bad(bundle):
+        return Report([Issue("bad data", "data/a.csv")])
+
+    report, receipt = await edit(s, first, BUNDLE, check=bad)
+    assert receipt is None and not report.valid
+    assert len(repo.commits) == 1
+
+
+async def test_rows_of_the_base_changed_by_hand_refuse_the_edit():
+    repo = fake()
+    s, first = await opened(repo)
+    branch = repo.pulls[0]["branch"]
+    sha = await repo.commit_on_branch(
+        branch, first.head_sha, {"data/a.csv": b"id\n9\n1\n"}, "by hand"
+    )
+    first = PullReceipt(first.id, first.url, 1, sha)
+    issues = await refused(edit(s, first, BUNDLE))
+    assert issues[0][0] == "data/a.csv"
+    assert "Rows of the table changed on the branch: 0." in issues[0][1]
+
+
+async def test_an_edit_works_after_a_merge_and_takes_no_rows_of_other_people():
+    repo = fake()
+    s, first = await opened(repo)
+    await s.submit({"data/a.csv": b"id\n2\n"}, ADA, EMPTY)
+    merge(repo, 2)  # GitHub now shows a conflict on the first one
+    _, receipt = await edit(s, first, {"data/a.csv": b"id\n1\n3\n"})
+    assert tree(repo, receipt)["data/a.csv"] == b"id\n0\n1\n3\n"
+    # An id that was merged since is refused.
+    assert await refused(edit(s, receipt, {"data/a.csv": b"id\n2\n"})) == [
+        ("data/a.csv", "Identifier 2 already exists in the data repository")
+    ]
+
+
+async def test_an_edit_refuses_an_id_of_another_open_contribution():
+    repo = fake()
+    s, first = await opened(repo)
+    await s.submit({"data/a.csv": b"id\n2\n"}, ADA, EMPTY)
+    assert await refused(edit(s, first, {"data/a.csv": b"id\n1\n2\n"})) == [
+        ("data/a.csv", "Identifier 2 is in a contribution that waits for review")
+    ]
+
+
+async def test_an_edit_refuses_a_file_that_the_base_branch_has_now():
+    repo = fake()
+    s, first = await opened(repo)
+    repo.files = {**repo.files, "notes.md": b"merged"}
+    assert await refused(edit(s, first, {**BUNDLE, "notes.md": b"x"})) == [
+        ("notes.md", "This file already exists in the data repository")
+    ]
+
+
+async def test_taken_own_leaves_out_an_id_of_an_older_contribution():
+    repo = fake()
+    s = sink(repo)
+    await s.submit({"data/a.csv": b"id\n5\n"}, ADA, EMPTY)
+    _, second = await opened(repo, {"data/a.csv": b"id\n6\n"})
+    s = sink(repo)
+    branch = repo.pulls[1]["branch"]
+    sha = await repo.commit_on_branch(
+        branch, second.head_sha, {"data/a.csv": b"id\n0\n6\n5\n"}, "by hand"
+    )
+    seen = []
+
+    async def prepare(bundle, base, taken):
+        seen.append(taken)
+        return await merge_tables(bundle, base, taken)
+
+    s.prepare = prepare
+    second = PullReceipt(second.id, second.url, 2, sha)
+    await edit(s, second, {"data/a.csv": b"id\n6\n"})
+    (taken,) = seen
+    assert taken.own["data/a.csv"].ids == ["6"]
+    assert set(taken.open) == {1} and taken.ids("data/a.csv") == {"0", "5", "6"}
+
+
+async def test_the_body_keeps_the_contributor_and_a_failed_body_is_not_an_error():
+    repo = fake()
+    s, first = await opened(repo)
+    repo.pulls[0]["body"] = "Written by hand"  # no marker
+    _, receipt = await edit(s, first, {"data/a.csv": b"id\n1\n", "n.md": b"n"})
+    body = repo.pulls[0]["body"]
+    assert body.startswith("Written by hand\n\n") and "n.md" in body
+    repo.fail_on = "update_pull_body"
+    _, receipt = await edit(s, receipt, {"data/a.csv": b"id\n1\n"})
+    assert receipt is not None and repo.pulls[0]["body"] == body

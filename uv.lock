@@ -236,6 +236,9 @@ github = [
     { name = "hishel", extra = ["async", "httpx2"] },
     { name = "httpx2" },
 ]
+lfs = [
+    { name = "httpx2" },
+]
 
 [package.dev-dependencies]
 dev = [
@@ -252,10 +255,11 @@ requires-dist = [
     { name = "githubkit", extras = ["auth-app"], marker = "extra == 'github'", specifier = ">=0.17.1,<0.18" },
     { name = "hishel", extras = ["async", "httpx2"], marker = "extra == 'github'", specifier = ">=1.4.0,<2" },
     { name = "httpx2", marker = "extra == 'github'", specifier = ">=2.16,<3" },
+    { name = "httpx2", marker = "extra == 'lfs'", specifier = ">=2.16,<3" },
     { name = "pydantic", specifier = ">=2.9" },
     { name = "python-multipart", specifier = ">=0.0.9" },
 ]
-provides-extras = ["github"]
+provides-extras = ["lfs", "github"]
 
 [package.metadata.requires-dev]
 dev = [

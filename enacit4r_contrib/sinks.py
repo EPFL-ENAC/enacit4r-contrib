@@ -18,8 +18,17 @@ from datetime import date
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from enacit4r_contrib.bundle import BundleError, safe_path
-from enacit4r_contrib.contributions import MAX_IN_FLIGHT, read_submitter
+from enacit4r_contrib.bundle import BundleError, keep_file, safe_path
+from enacit4r_contrib.contributions import (
+    MAX_IN_FLIGHT,
+    NotAllowed,
+    added_files,
+    added_tables,
+    get_contribution,
+    is_owner,
+    read_start,
+    read_submitter,
+)
 from enacit4r_contrib.ingest import IngestError
 from enacit4r_contrib.issues import Issue, Report
 from enacit4r_contrib.pipeline import Bundle, Contributor, Person, Receipt, Refused
@@ -33,7 +42,15 @@ from enacit4r_contrib.prepare import (
     merge_tables,
     read_base,
 )
-from enacit4r_contrib.repo import Blob, BranchExists, PullInfo, PullRef, Repo, Source
+from enacit4r_contrib.repo import (
+    Blob,
+    BranchExists,
+    BranchMoved,
+    PullInfo,
+    PullRef,
+    Repo,
+    Source,
+)
 from enacit4r_contrib.tables import (
     TABLES_FILE,
     AddedRows,
@@ -42,7 +59,7 @@ from enacit4r_contrib.tables import (
     added_rows,
     read_table,
 )
-from enacit4r_contrib.trailers import build_commit_message
+from enacit4r_contrib.trailers import address, build_commit_message, format_trailers
 
 if TYPE_CHECKING:
     from enacit4r_contrib.lfs import LfsStore
@@ -55,6 +72,10 @@ MAX_PULLS = 10_000
 """A missing pull request gives an id twice, so the sink reads the full list."""
 RECENT_SECONDS = 60
 """How long the list of the host can miss a pull request that we opened."""
+EDITED_BY = "Edited-by"
+"""The trailer of an edit by a person who is not the owner."""
+FILES_MARKER = "<!-- enacit4r-contrib: files -->"
+"""In the body of a pull request, an edit writes again all that follows this line."""
 
 
 @dataclass(frozen=True)
@@ -85,6 +106,8 @@ def build_pr_body(
     report: Report,
     notes: Sequence[str] = (),
 ) -> str:
+    """The part on the contributor, then `FILES_MARKER`, then the files, the
+    warnings and the notes. An edit changes only the part after the marker."""
     c = contributor
     lines = [
         "## Contributor",
@@ -97,7 +120,12 @@ def build_pr_body(
         lines.append(f"- ORCID: {c.orcid}")
     if c.note:
         lines += ["", *(f"> {line}" for line in c.note.splitlines())]
-    lines += [
+    return _quiet("\n".join([*lines, "", _files_part(paths, report, notes)]))
+
+
+def _files_part(paths: Sequence[str], report: Report, notes: Sequence[str]) -> str:
+    lines = [
+        FILES_MARKER,
         "",
         f"<details><summary>Files ({len(paths)})</summary>",
         "",
@@ -120,7 +148,17 @@ def build_pr_body(
             )
             lines.append(_line(f"- {w.message}" + (f" ({where})" if where else "")))
     lines += [*_notes(notes), "", "Checked by enacit4r-contrib"]
-    return _quiet("\n".join(lines))
+    return "\n".join(lines)
+
+
+def _edited_body(
+    old: str, paths: Sequence[str], report: Report, notes: Sequence[str]
+) -> str:
+    """`old` with a new part after `FILES_MARKER`. With no marker, the new part
+    goes at the end."""
+    kept, found, _ = old.partition(FILES_MARKER)
+    top = kept if found else old.rstrip() + "\n\n"
+    return top + _quiet(_files_part(paths, report, notes))
 
 
 def _quiet(body: str) -> str:
@@ -150,7 +188,10 @@ def _table_issues(
         raise TableError(
             f"prepare changed rows of {t.path}: {', '.join(added.changed)}"
         )
-    in_base, in_use = taken.base[t.path], taken.ids(t.path)
+    in_base = taken.base[t.path]
+    own = taken.own.get(t.path)
+    # On an edit, the rows of this contribution keep their ids.
+    in_use = taken.ids(t.path) - set(own.ids if own else ())
     issues, seen = [], set()
     for id_ in added.ids:
         if not id_:
@@ -168,12 +209,41 @@ def _table_issues(
     return issues
 
 
+def _name(person: Person) -> str:
+    return _line(person.name) or person.id
+
+
+def _editor(person: Person) -> str:
+    """`Name <address>`, or the name alone when there is no address."""
+    return address(_name(person), person.email) if person.email else _name(person)
+
+
+def _own(
+    own: Mapping[str, AddedRows],
+    base: Mapping[str, frozenset[str]],
+    older: Sequence[Mapping[str, AddedRows]],
+) -> dict[str, AddedRows]:
+    """The rows of the contribution, without an id that the base branch or an
+    older open contribution has. So `prepare` gives a new one to such a row."""
+    out = {}
+    for path, rows in own.items():
+        used = set(base.get(path, ())).union(*(o[path].ids for o in older if path in o))
+        keep = [i for i, id_ in enumerate(rows.ids) if id_ not in used]
+        out[path] = AddedRows(
+            rows.header,
+            [rows.ids[i] for i in keep],
+            [rows.rows[i] for i in keep],
+            rows.changed,
+        )
+    return out
+
+
 class PullRequestSink:
     """Submits a contribution as one branch, one commit and one pull request.
 
     prepare: makes the final files. The default adds the rows to the tables.
-    protected: patterns of paths that `submit` and `propose` refuse, in any case.
-    A path with a part that starts with a dot is always refused.
+    protected: patterns of paths that `submit`, `update` and `propose` refuse,
+    in any case. A path with a part that starts with a dot is always refused.
     reviewers: logins of the host, or an async function that gives them.
     lfs: where the files that match its patterns go.
 
@@ -247,6 +317,124 @@ class PullRequestSink:
         await self._ask_reviewers(pull.number)
         return PullReceipt(id_, pull.url, pull.number, sha)
 
+    async def update(
+        self,
+        number: int,
+        head_sha: str,
+        bundle: Bundle,
+        person: Person,
+        *,
+        check: Callable[[Bundle], Awaitable[Report]],
+        keep: Mapping[str, str] | None = None,
+    ) -> tuple[Report, PullReceipt | None]:
+        """Add one commit to an open contribution, from a new upload.
+
+        head_sha: the head of the branch that the person saw. keep: the files of
+        the pull request that stay, path in the upload -> path in the pull
+        request. `check` runs when the kept files are in the bundle. No receipt
+        when its report has errors. Raise `NotAContribution`, `NotAllowed`,
+        `BranchMoved` or `Refused`."""
+        found = await get_contribution(
+            self.repo, number, base=self.base, branch_prefix=self.branch_prefix
+        )
+        pull, owner = found.pull, is_owner(found, person)
+        if not (person.curator or (owner and person.contributor)):
+            raise NotAllowed("Only the owner or a curator can edit this contribution")
+        if head_sha != pull.head_sha:
+            raise BranchMoved(pull.head_ref, head_sha=pull.head_sha)
+        # `prepare` gets the commit that the branch started from, so the rows of
+        # other people are not in the diff. An edit also works with a conflict.
+        old = await read_start(self.repo, self.base, head_sha)
+        head = await self.repo.tree(head_sha)
+        added = {f.path: f.sha for f in added_files(old, head) if f.status == "added"}
+        if keep:
+            bundle = await self._keep(bundle, keep, added)
+        report = await check(bundle)
+        if not report.valid:
+            return report, None
+        async with self._lock:
+            tip, ids, open_rows = await self._read(leave_out=number)
+            own = await added_tables(self.repo, pull, old, paths=head)
+            if changed := [(p, r.changed) for p, r in own.items() if r.changed]:
+                raise Refused(
+                    Issue(
+                        "Rows of the table changed on the branch: "
+                        f"{', '.join(c)}. Finish this contribution on the git host",
+                        p,
+                    )
+                    for p, c in changed
+                )
+            # A table that left `.contrib.toml` since the start has no ids here.
+            ids = {t.path: frozenset() for t in old.tables} | ids
+            older = [rows for n, rows in open_rows.items() if n < number]
+            taken = Taken(ids, open_rows, _own(own, ids, older))
+            changes = await self._make(
+                lambda base, taken: self.prepare(bundle, base, taken), old, taken
+            )
+            issues = await self._check(changes, old, taken, adding=True)
+            for path in changes.files:
+                # The same rule as `submit`: no file of the base branch.
+                if path not in head and path in tip.paths and path not in ids:
+                    message = "This file already exists in the data repository"
+                    issues.append(Issue(message, path))
+            if issues:
+                raise Refused(issues)
+            files = dict(changes.files)
+            for t in old.tables:
+                # A table that `prepare` does not give anymore gets back its rows.
+                was = old.paths.get(t.path)
+                if t.path not in files and was and head.get(t.path) not in (was, None):
+                    files[t.path] = Blob(was)
+            files = await self._stored(files, old)
+            gone = [p for p in added if p not in files]
+            message = format_trailers(
+                f"{self.title}: edit by {_name(person)}",
+                [
+                    *((k, v) for k, values in found.trailers.items() for v in values),
+                    *([] if owner else [(EDITED_BY, _editor(person))]),
+                ],
+            )
+            try:
+                sha = await self.repo.commit_on_branch(
+                    pull.head_ref, head_sha, files, message, deletions=gone, known=head
+                )
+            except BranchMoved as e:
+                now = ""
+                try:
+                    now = await self.repo.head(pull.head_ref)
+                except Exception:
+                    log.exception("could not read the head of %s", pull.head_ref)
+                raise BranchMoved(e.branch, reason=e.reason, head_sha=now) from e
+        try:
+            body = _edited_body(pull.body, list(bundle), report, changes.notes)
+            await self.repo.update_pull_body(number, body)
+        except Exception:
+            log.exception("could not write the body of #%s", number)
+        id_ = pull.head_ref.removeprefix(self.branch_prefix)
+        return report, PullReceipt(id_, pull.url, number, sha)
+
+    async def _keep(
+        self, bundle: Bundle, keep: Mapping[str, str], added: Mapping[str, str]
+    ) -> Bundle:
+        """`bundle` with each kept file. Raise `Refused` when one can't stay."""
+        issues = []
+        for left, right in keep.items():
+            if not isinstance(left, str) or not self._safe(left):
+                issues.append(Issue("This path is not valid", str(left)))
+            elif right not in added:
+                message = "This file is not one that the contribution adds"
+                issues.append(Issue(message, left, value=str(right)))
+            elif left in bundle:
+                issues.append(
+                    Issue("This file is sent and kept at the same time", left)
+                )
+        if issues:
+            raise Refused(issues)
+        for left, right in keep.items():
+            blob = Blob(added[right])
+            bundle = keep_file(bundle, left, await self.repo.get_blob(blob.sha), blob)
+        return bundle
+
     async def propose(
         self,
         branch: str,
@@ -310,15 +498,39 @@ class PullRequestSink:
         self, make: Callable[[Base, Taken], Awaitable[Changes]], *, adding: bool
     ) -> tuple[RepoBase, Changes]:
         """Read the repository, call `make` and check what it gives."""
+        base, ids, open_rows = await self._read()
+        taken = Taken(ids, open_rows)
+        changes = await self._make(make, base, taken)
+        if issues := await self._check(changes, base, taken, adding=adding):
+            raise Refused(issues)
+        return base, changes
+
+    async def _read(
+        self, *, leave_out: int | None = None
+    ) -> tuple[RepoBase, dict[str, frozenset[str]], dict[int, dict[str, AddedRows]]]:
+        """The head of the base branch, its ids, and the rows of each open
+        contribution but `leave_out`."""
         pulls = await self._open_pulls(self.base)
+        pulls = [p for p in pulls if p.number != leave_out]
         # The head comes after the list. In the other order, a contribution that
         # is merged between the two is in neither, and its number is given again.
         base = await read_base(self.repo, await self.repo.head(self.base))
-        taken = Taken(await base_ids(base), await self._open_rows(pulls, base))
+        return base, await base_ids(base), await self._open_rows(pulls, base)
+
+    @staticmethod
+    async def _make(
+        make: Callable[[Base, Taken], Awaitable[Changes]], base: Base, taken: Taken
+    ) -> Changes:
         try:
-            changes = await make(base, taken)
+            return await make(base, taken)
         except IngestError as e:
             raise Refused(e.issues or [Issue(e.message)]) from e
+
+    async def _check(
+        self, changes: Changes, base: Base, taken: Taken, *, adding: bool
+    ) -> list[Issue]:
+        """What is wrong in `changes`. Raise `Refused` for a path that the sink
+        never writes, before it reads a table."""
         if adding and changes.deletions:
             raise ValueError("prepare can't delete a file in a contribution")
         if not changes.files and not changes.deletions:
@@ -332,9 +544,7 @@ class PullRequestSink:
                 issues += await asyncio.to_thread(
                     _table_issues, t, old, new, taken, adding=adding
                 )
-        if issues:
-            raise Refused(issues)
-        return base, changes
+        return issues
 
     def _path_issues(
         self, changes: Changes, base: Base, *, adding: bool
@@ -357,11 +567,15 @@ class PullRequestSink:
             issues.append(Issue(message, path))
         return issues
 
-    def _writable(self, path: str) -> bool:
+    @staticmethod
+    def _safe(path: str) -> bool:
         try:
-            if safe_path(path) != path:
-                return False
+            return safe_path(path) == path
         except BundleError:
+            return False
+
+    def _writable(self, path: str) -> bool:
+        if not self._safe(path):
             return False
         if any(part.startswith(".") for part in path.split("/")):
             return False
@@ -403,7 +617,7 @@ class PullRequestSink:
 
         async def read_rows(pull: PullInfo, old: RepoBase) -> dict[str, AddedRows]:
             async with slots:
-                return await self._rows_of(pull, old)
+                return await added_tables(self.repo, pull, old)
 
         starts = await asyncio.gather(*(start(p) for p in new))
         shas = list(dict.fromkeys(starts))
@@ -416,24 +630,6 @@ class PullRequestSink:
         known = {**self._rows, **{keys[p.number]: r for p, r in zip(new, found)}}
         self._rows = {key: known[key] for key in keys.values()}
         return {number: known[keys[number]] for number in sorted(keys)}
-
-    async def _rows_of(self, pull: PullInfo, old: RepoBase) -> dict[str, AddedRows]:
-        """The rows of one contribution, against the commit that it started from."""
-        paths = await self.repo.tree(pull.head_sha)
-        out = {}
-        for t in old.tables:
-            before, after = old.paths.get(t.path), paths.get(t.path)
-            if before is None or after is None or before == after:
-                continue
-            head = await self.repo.get_blob(after)
-            try:
-                out[t.path] = added_rows(head, await old.read(t.path), t)
-            except (TableError, UnicodeDecodeError) as e:
-                # Without its ids, the next number can be one of them.
-                raise TableError(
-                    f"Can't read {t.path} in pull request #{pull.number}: {e}"
-                ) from e
-        return out
 
     async def _bytes(self, content: Source) -> bytes:
         if isinstance(content, Blob):

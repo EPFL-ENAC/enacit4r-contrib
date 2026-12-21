@@ -2,7 +2,8 @@
 
 `contribution_router` adds two endpoints to your backend. The browser
 uses the first endpoint to check the files while the contributor
-corrects them. It uses the second endpoint to submit them. This page
+corrects them. It uses the second endpoint to submit them. With an
+`identity`, a third endpoint edits an open contribution. This page
 gives the request format, each status code, the limits, and a browser
 client.
 
@@ -12,6 +13,7 @@ client.
 | --------------------- | ------------------------------------------- |
 | `POST /validate`      | Check the files. Nothing is stored.         |
 | `POST /contributions` | Check the files again, then submit them.    |
+| `PUT /contributions/{number}` | Edit an open contribution. Only with `identity`, and a sink with `update`. |
 | `GET /contributions/{id}/state` | The state of a draft. Only with `public_state`. |
 | `GET /contributions/jobs/{job}` | The state of a submission, then its result. Only with `background=True`. |
 
@@ -86,6 +88,8 @@ With an `identity`:
   curator.
 - A custom sink must accept `person` in `submit` and `person_id` in
   `open_count`. Read [Sinks](sinks.md#write-a-different-sink).
+- The router adds `PUT /contributions/{number}`, the edit, if the sink
+  has an `update` (`PullRequestSink` has one, `DraftSink` does not).
 
 Without `identity`, each visitor can send a contribution, as in 0.9.0.
 
@@ -114,10 +118,61 @@ The body of an answer has one of two shapes. A report is
 In a 422 answer, `issues` tells you that the data has errors. A
 `detail` tells you that a contributor field has an error.
 
+The answers of `PUT /contributions/{number}` are in
+[Edit a contribution](#edit-a-contribution).
+
 The sink can refuse the files after the validator, for example an id
 that a contribution that waits for review already has, or a protected
 path. The answer is then 422 with the issues of the sink, and nothing
 is written. In 0.9.0, a duplicate id that only the sink saw gave 502.
+
+## Edit a contribution
+
+`PUT /contributions/{number}` adds one commit to an open contribution.
+The owner of the contribution (with `contributor`) or a curator can
+call it. The route exists only with an `identity` and a sink that has
+an `update`. Read [Sinks](sinks.md#edit-an-open-contribution) for what
+the sink does.
+
+The route takes `multipart/form-data`, with no contributor field:
+
+| Field      | Rule                                                         |
+| ---------- | ------------------------------------------------------------ |
+| `files`    | The files that changed, and each table again, the same as in `POST`. One file at least |
+| `head_sha` | Required. The `head_sha` of `GET /contributions/{number}`, or of the answer of the last edit |
+| `keep`     | Optional. A JSON object: a path in the upload, then a path in the pull request, for each file that stays |
+
+- The route does not remove a top folder. Give each path as `allow`
+  knows it, in `files` and in `keep`. A folder of files that worked
+  with `POST` can thus get 422 here.
+- Each left path of `keep` follows the rules of a sent file: `allow`,
+  `skip` and a safe path. Else the answer is 422.
+- A file that is not in `files` and not in `keep` leaves the pull
+  request. Thus send back each path that the read route gave, also the
+  web versions of a photo.
+- The router checks the full bundle, with the kept files: the issues of
+  the intake, then `Pipeline.check`.
+
+| Status | Body                                        | Cause                                      |
+| ------ | ------------------------------------------- | ------------------------------------------ |
+| 200    | Report, with `id`, `url`, `number` and `head_sha` | The commit is on the branch          |
+| 202    | `{"job": str, "state": "queued"}`           | The job is accepted. Only with `background=True` |
+| 400    | `{"detail": str}`                           | The upload is refused                      |
+| 401    | `{"detail": str}`                           | No sign-in                                 |
+| 403    | `{"detail": str}`                           | Not the owner and not a curator, or not a `contributor` |
+| 404    | `{"detail": str}`                           | Not an open contribution: closed, from a fork, or not made by the library |
+| 409    | `{"detail": str, "reason": str, "head_sha": str}` | The branch moved since `head_sha`    |
+| 422    | Report                                      | The data has errors, or the sink refused the files |
+| 422    | `{"detail": str}`                           | `head_sha` is missing, or `keep` is not valid |
+| 429    | `{"detail": str}`                           | The rate limit, the same counter as `POST` |
+| 502    | `{"detail": str}`                           | The git host or the LFS server failed. Nothing changed |
+| 503    | `{"detail": str}`                           | The router has `enabled=False`             |
+
+After a 409, `head_sha` is the head of the branch now, and `reason` is
+`edited`: someone changed the contribution. Tell the person, and load
+the contribution again.
+
+Keep the `head_sha` of a 200 answer for the next edit.
 
 ## Submit in the background
 
@@ -149,6 +204,11 @@ In a job that is done, `status` and `result` are the status code and
 the body that `POST /contributions` answers without `background`: 201
 with `id` and `url`, 422 with the report, 429 when the review queue is
 full, 502 when the sink failed.
+
+`PUT /contributions/{number}` works the same way with
+`background=True`: it answers 202 and a job. The `status` of the job is
+then one of the answers of [the edit](#edit-a-contribution), for
+example 200 or 409. The two routes share the jobs and `max_waiting`.
 
 The job id is a random secret. Only the browser that has the id can
 read the result.

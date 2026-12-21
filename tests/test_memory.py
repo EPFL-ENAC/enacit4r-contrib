@@ -3,7 +3,8 @@
 A child process posts a 200 MB zip of 20 photos (random bytes, so the zip does
 not compress them) through the router, a validator that reads each file, and
 the sink with the default `prepare`. It merges the table, uploads the photos to a
-fake LFS server and commits the rest.
+fake LFS server and commits the rest. Then an edit keeps the 20 photos: it sends
+nothing to the LFS server.
 """
 
 import os
@@ -23,7 +24,7 @@ CHILD = textwrap.dedent(
     import asyncio, hashlib, json, resource, sys
     import httpx, httpx2
     from fastapi import FastAPI
-    from enacit4r_contrib import Pipeline, contribution_router
+    from enacit4r_contrib import Person, Pipeline, contribution_router
     from enacit4r_contrib.lfs import LfsStore
     from enacit4r_contrib.sinks import PullRequestSink
     from enacit4r_contrib.testing import FakeRepo
@@ -40,10 +41,13 @@ CHILD = textwrap.dedent(
             return httpx2.Response(200, json={"objects": objects})
         return httpx2.Response(200)
 
+    puts = []
+
     class Streaming(httpx2.AsyncBaseTransport):
         # Reads a PUT body chunk by chunk, as a real server would.
         async def handle_async_request(self, request):
             if request.method == "PUT":
+                puts.append(request.url.path)
                 h = hashlib.sha256()
                 async for chunk in request.stream:
                     h.update(chunk)
@@ -60,6 +64,9 @@ CHILD = textwrap.dedent(
     async def credentials():
         return "git", "token"
 
+    async def identity():
+        return Person("a-1", "Ada", "ada@example.org")
+
     async def main(upload):
         repo = FakeRepo(files={".contrib.toml": b'[[tables]]\\npath = "data.csv"',
                                "data.csv": b"id\\n"})
@@ -69,6 +76,7 @@ CHILD = textwrap.dedent(
         sink = PullRequestSink(repo, base="main", lfs=lfs)
         app.include_router(contribution_router(Pipeline(validate, sink),
                                                allow=["*.jpg", "*.csv"],
+                                               identity=identity,
                                                max_file_bytes=2**30,
                                                max_total_bytes=2**31))
         person = {"name": "Ada", "email": "ada@example.org", "institution": "EPFL"}
@@ -80,14 +88,24 @@ CHILD = textwrap.dedent(
                 files = [("files", ("up.zip", f, "application/zip"))]
                 r = await c.post("/contributions", data=person, files=files,
                                  timeout=None)
-        assert r.status_code == 201, r.text
+            assert r.status_code == 201, r.text
+            sent = len(puts)
+            branch = repo.pulls[0]["branch"]
+            keep = {f"photo{i}.jpg": f"photo{i}.jpg" for i in range(%d)}
+            r = await c.put("/contributions/1",
+                            data={"head_sha": repo.heads[branch],
+                                  "keep": json.dumps(keep)},
+                            files=[("files", ("data.csv", b"id\\n1\\n2\\n"))])
+        assert r.status_code == 200, r.text
         assert len(repo.commits[0]["files"]) == %d
         assert repo.commits[0]["files"]["data.csv"] == b"id\\n1\\n"
+        assert len(puts) == sent == %d  # the edit sends no photo again
+        assert repo.commits[1]["files"] == {"data.csv": b"id\\n1\\n2\\n"}
         print(before, peak())
 
     asyncio.run(main(sys.argv[1]))
     """
-    % (PHOTOS + 1)
+    % (PHOTOS, PHOTOS + 1, PHOTOS)
 )
 
 

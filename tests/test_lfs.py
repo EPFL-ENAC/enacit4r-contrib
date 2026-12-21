@@ -3,13 +3,19 @@
 import base64
 import hashlib
 import json
+import subprocess
+import sys
+import textwrap
 from datetime import date
 from urllib.parse import parse_qsl
 
+import httpx
 import httpx2
 import pytest
+from fastapi import FastAPI
 
-from enacit4r_contrib import Contributor, FileBundle, Report
+from enacit4r_contrib import Contributor, FileBundle, Person, Report
+from enacit4r_contrib.curation import curation_router
 from enacit4r_contrib.lfs import (
     LfsError,
     LfsStore,
@@ -37,6 +43,7 @@ class FakeLfs:
         self.auth = []
         self.batches = []
         self.puts = []
+        self.downloads = []
 
     def __call__(self, request: httpx2.Request) -> httpx2.Response:
         self.auth.append(
@@ -44,6 +51,8 @@ class FakeLfs:
         )
         if request.url.path.endswith("/objects/batch"):
             body = json.loads(request.content)
+            if body["operation"] == "download":
+                return self.download(body)
             assert body["operation"] == "upload"
             self.batches.append([o["oid"] for o in body["objects"]])
             out = []
@@ -75,7 +84,21 @@ class FakeLfs:
         if request.url.path.endswith("/verify"):
             ok = json.loads(request.content)["oid"] in self.objects
             return httpx2.Response(200 if ok else 404)
+        if request.method == "GET" and "/object/" in request.url.path:
+            oid = request.url.path.rsplit("/", 1)[-1]
+            return httpx2.Response(200, content=self.objects[oid])
         return httpx2.Response(404)
+
+    def download(self, body):
+        self.downloads.append([o["oid"] for o in body["objects"]])
+        out = []
+        for o in body["objects"]:
+            if self.error or o["oid"] not in self.objects:
+                out.append({**o, "error": {"code": 404, "message": "not found"}})
+            else:
+                href = f"{URL}/object/{o['oid']}"
+                out.append({**o, "actions": {"download": {"href": href}}})
+        return httpx2.Response(200, json={"objects": out})
 
 
 def store(server, patterns=("submissions/**/*.jpg",)):
@@ -340,3 +363,153 @@ async def test_the_sink_streams_a_file_bundle(tmp_path):
     assert files["photo.jpg"] == pointer(PHOTO)
     assert files["data.csv"] == b"id\n1\n"
     assert server.objects[OID] == PHOTO
+
+
+# Read an object back.
+
+
+async def read_all(chunks):
+    return b"".join([c async for c in chunks])
+
+
+async def test_download_gives_the_object_of_a_pointer_with_the_credentials():
+    server = FakeLfs(have=())
+    server.objects[OID] = PHOTO
+    assert await read_all(store(server).download(pointer(PHOTO))) == PHOTO
+    assert server.downloads == [[OID]]
+    auth = "Basic " + base64.b64encode(b"git:token").decode()
+    assert server.auth[-1] == ("GET", f"/api/org/data/object/{OID}", auth)
+
+
+async def test_download_refuses_a_file_that_is_not_a_pointer():
+    for data in (
+        PHOTO,
+        pointer(PHOTO) + b"x",
+        pointer(PHOTO).replace(b"sha256", b"md5"),
+    ):
+        with pytest.raises(LfsError, match="not an LFS pointer"):
+            await read_all(store(FakeLfs()).download(data))
+
+
+async def test_download_of_a_missing_object_raises():
+    with pytest.raises(LfsError, match="refused"):
+        await read_all(store(FakeLfs()).download(pointer(PHOTO)))
+
+
+async def test_download_of_another_content_raises_at_the_end():
+    server = FakeLfs()
+    server.objects[OID] = b"something else"
+    with pytest.raises(LfsError, match="another content"):
+        await read_all(store(server).download(pointer(PHOTO)))
+
+
+async def test_a_download_on_another_host_gets_no_credentials():
+    seen = {}
+
+    def server(request):
+        if request.url.path.endswith("/objects/batch"):
+            href = f"https://storage.example/{OID}"
+            obj = {
+                "oid": OID,
+                "size": len(PHOTO),
+                "actions": {"download": {"href": href}},
+            }
+            return httpx2.Response(200, json={"objects": [obj]})
+        seen["auth"] = request.headers.get("authorization")
+        return httpx2.Response(200, content=PHOTO)
+
+    assert await read_all(store(server).download(pointer(PHOTO))) == PHOTO
+    assert seen == {"auth": None}
+
+
+# The routes and the edit, with photos in LFS.
+
+ADA = Contributor(name="Ada", email="ada@example.org", institution="EPFL")
+OWNER = Person("a-1", "Ada", "ada@example.org")
+
+
+async def lfs_contribution():
+    server = FakeLfs()
+    repo = FakeRepo(files=dict(TABLES))
+    lfs = store(server, ["*.jpg"])
+    sink = PullRequestSink(repo, base="main", lfs=lfs)
+    bundle = {"photo.jpg": PHOTO, "data.csv": b"id\n1\n"}
+    receipt = await sink.submit(bundle, ADA, Report([]), person=OWNER)
+    return server, repo, lfs, sink, receipt
+
+
+def curation_client(repo, lfs):
+    async def identity():
+        return OWNER
+
+    app = FastAPI()
+    router = curation_router(repo, base="main", identity=identity, lfs=lfs)
+    app.include_router(router)
+    return httpx.AsyncClient(transport=httpx.ASGITransport(app), base_url="http://t")
+
+
+async def test_the_file_route_gives_the_photo_and_not_its_pointer():
+    server, repo, lfs, _, _ = await lfs_contribution()
+    r = await curation_client(repo, lfs).get("/contributions/1/files/photo.jpg")
+    assert r.status_code == 200 and r.content == PHOTO
+    assert r.headers["content-type"] == "image/jpeg"
+    assert r.headers["x-content-type-options"] == "nosniff"
+    r = await curation_client(repo, None).get("/contributions/1/files/photo.jpg")
+    assert r.content == pointer(PHOTO)  # without a store, git holds the pointer
+    server.objects.clear()
+    r = await curation_client(repo, lfs).get("/contributions/1/files/photo.jpg")
+    assert r.status_code == 502
+
+
+async def test_a_kept_photo_is_not_sent_again_to_lfs():
+    server, repo, lfs, sink, first = await lfs_contribution()
+    uploads = len(server.puts)
+    seen = []
+
+    async def check(bundle):
+        seen.append(bundle["photo.jpg"])
+        return Report([])
+
+    new = b"\xff\xd8 another photo"
+    _, receipt = await sink.update(
+        1,
+        first.head_sha,
+        {"data.csv": b"id\n1\n2\n", "new.jpg": new},
+        OWNER,
+        check=check,
+        keep={"photo.jpg": "photo.jpg"},
+    )
+    assert seen == [pointer(PHOTO)]  # the validator gets what git holds
+    assert len(server.puts) == uploads + 1  # only the new photo
+    assert server.objects[hashlib.sha256(new).hexdigest()] == new
+    files = repo.branches[repo.pulls[0]["branch"]]
+    assert files["photo.jpg"] == pointer(PHOTO) and files["new.jpg"] == pointer(new)
+    assert set(repo.commits[-1]["files"]) == {"data.csv", "new.jpg"}
+    assert receipt.head_sha == repo.heads[repo.pulls[0]["branch"]]
+
+
+def test_lfs_needs_no_package_of_github():
+    """`lfs.py` with the extra `lfs` alone: githubkit can't be imported."""
+    code = textwrap.dedent(
+        """
+        import sys
+
+        class NoGitHub:
+            def find_spec(self, name, path=None, target=None):
+                if name.split(".")[0] == "githubkit":
+                    raise ImportError("githubkit is not installed")
+
+        sys.meta_path.insert(0, NoGitHub())
+        from enacit4r_contrib.lfs import LfsStore
+        from enacit4r_contrib.curation import curation_router
+        from enacit4r_contrib.sinks import PullRequestSink
+        try:
+            import enacit4r_contrib.github
+        except ImportError:
+            print("ok")
+        """
+    )
+    out = subprocess.run(
+        [sys.executable, "-c", code], capture_output=True, text=True, check=True
+    )
+    assert out.stdout.strip() == "ok"

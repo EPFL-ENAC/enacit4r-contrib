@@ -114,11 +114,13 @@ def _merge(
 ) -> tuple[bytes, list[Issue]]:
     """The new table, or the issues with the line of each duplicate."""
     in_base = set(taken.base[t.path])
+    # On an edit, the rows of this contribution keep their ids.
+    own = set(taken.own[t.path].ids) if t.path in taken.own else set()
     kw = {"file": t.path, "id_column": t.id_column, "header_rows": t.header_rows}
     issues = duplicate_id_issues(rows, in_base, **kw)
     issues += duplicate_id_issues(
         rows,
-        taken.ids(t.path) - in_base,
+        taken.ids(t.path) - in_base - own,
         message="Identifier {id} is in a contribution that waits for review",
         **kw,
     )
