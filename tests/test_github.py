@@ -703,3 +703,49 @@ async def test_get_pull_of_an_unknown_number_raises_lookup_error(repo):
     repo._gh.rest.pulls = Pulls(0)
     with pytest.raises(LookupError):
         await repo.get_pull(4)
+
+
+async def test_merge_commit_builds_on_the_base_with_two_parents_and_no_force(repo):
+    git, moved = repo._gh.rest.git, []
+
+    async def update_ref(owner, name, *, ref, data):
+        moved.append((ref, data))
+
+    git.async_update_ref = update_ref
+    sha = await repo.merge_commit(
+        "contrib/x", "head", "base", {"t.csv": b"id\n1\n"}, "m", deletions=["gone"]
+    )
+    assert sha == "new-commit"
+    assert git.tree["base_tree"] == "base"
+    assert [e["path"] for e in git.tree["tree"]] == ["t.csv", "gone"]
+    assert git.commit == {
+        "message": "m",
+        "tree": "new-tree",
+        "parents": ["head", "base"],
+    }
+    assert moved == [("heads/contrib/x", {"sha": "new-commit", "force": False})]
+
+
+async def test_merge_commit_with_no_file_takes_the_tree_of_the_base(repo):
+    git = repo._gh.rest.git
+
+    async def update_ref(owner, name, *, ref, data):
+        raise failed(422)
+
+    git.async_update_ref = update_ref
+    with pytest.raises(BranchMoved):
+        await repo.merge_commit("contrib/x", "head", "base", {}, "m")
+    assert ("get_commit", "base") in git.calls
+    assert git.commit["tree"] == "base-tree"
+    assert git.commit["parents"] == ["head", "base"]
+
+
+async def test_comment(repo):
+    sent = []
+
+    async def create_comment(owner, name, number, *, data):
+        sent.append((owner, name, number, data))
+
+    repo._gh.rest.issues = SimpleNamespace(async_create_comment=create_comment)
+    await repo.comment(4, "hello")
+    assert sent == [("owner", "name", 4, {"body": "hello"})]

@@ -3,12 +3,14 @@ import pytest
 from enacit4r_contrib.tables import (
     AddedRows,
     DuplicateIds,
+    TableConflict,
     TableError,
     TableMerge,
     added_rows,
     duplicate_id_issues,
     escape_formula,
     merge_rows,
+    merge_table,
     read_table,
     read_tables,
     table_ids,
@@ -225,3 +227,74 @@ fixed = { source = "web" }
 def test_read_tables_fails_loud(text, match):
     with pytest.raises(TableError, match=match):
         read_tables(text.encode())
+
+
+T = TableMerge("t.csv")
+OLD = b"id,x\n1,a\n2,b\n3,c\n"
+
+
+def test_merge_table_puts_the_new_rows_after_the_rows_of_the_base_branch():
+    head = OLD + b"10,mine\n11,mine\n"
+    new = OLD + b"4,merged\n"
+    assert merge_table(OLD, head, new, T) == new + b"10,mine\n11,mine\n"
+
+
+def test_merge_table_with_nothing_to_add_gives_the_base_branch():
+    new = OLD + b"4,merged\n"
+    assert merge_table(OLD, OLD, new, T) is new
+
+
+def test_a_new_row_with_an_id_of_the_base_branch_is_a_conflict():
+    with pytest.raises(TableConflict) as e:
+        merge_table(OLD, OLD + b"4,mine\n5,ok\n", OLD + b"4,mine\n", T)
+    assert e.value.ids == ["4"]  # also with the same row
+
+
+def test_a_change_stays_when_the_base_branch_did_not_change_the_row():
+    head = b"id,x\n1,a\n2,withdrawn\n"  # 2 changed, 3 removed
+    new = OLD + b"4,merged\n"
+    assert merge_table(OLD, head, new, T) == b"id,x\n1,a\n2,withdrawn\n4,merged\n"
+
+
+def test_the_same_change_on_the_two_branches_is_nothing_to_do():
+    head = b"id,x\n1,a\n2,B\n3,c\n"
+    new = b"id,x\n1,a\n2,B\n3,c\n4,merged\n"
+    assert merge_table(OLD, head, new, T) == new
+
+
+@pytest.mark.parametrize("new", [b"id,x\n1,a\n2,theirs\n3,c\n", b"id,x\n1,a\n3,c\n"])
+def test_another_change_of_the_same_row_is_a_conflict(new):
+    head = b"id,x\n1,a\n2,mine\n3,c\n9,new\n"
+    with pytest.raises(TableConflict) as e:
+        merge_table(OLD, head, new, T)
+    assert e.value.ids == ["2"]
+
+
+def test_other_header_rows_are_a_conflict_with_no_id():
+    with pytest.raises(TableConflict) as e:
+        merge_table(OLD, OLD + b"9,z\n", b"id,y\n1,a\n", T)
+    assert e.value.ids == [] and isinstance(e.value, TableError)
+
+
+def test_merge_table_keeps_the_bom_the_crlf_and_the_bytes_of_four_header_rows():
+    top = b"\xef\xbb\xbfA,B\r\nunit,-\r\n,\r\nid,x\r\n"
+    old = top + b'1,"a, b"\r\n2,b\r\n'
+    head = old.replace(b"2,b\r\n", b"2,gone\r\n") + b"7,new\r\n"
+    new = old + b'3,"multi\r\nline"\r\n'
+    t = TableMerge("t.csv", header_rows=4)
+    assert merge_table(old, head, new, t) == (
+        top + b'1,"a, b"\r\n2,gone\r\n3,"multi\r\nline"\r\n7,new\r\n'
+    )
+
+
+def test_the_added_rows_take_the_line_ending_of_the_base_branch():
+    new = b"id,x\r\n1,a\r\n2,b\r\n3,c\r\n4,d"  # no newline at the end
+    out = merge_table(OLD, OLD + b"9,z\n", new, T)
+    assert out == b"id,x\r\n1,a\r\n2,b\r\n3,c\r\n4,d\r\n9,z\r\n"
+
+
+def test_a_withdrawal_next_to_new_rows_and_ids_that_appear_twice():
+    old = b"id,x\n1,a\n1,a2\n2,b\n"
+    head = b"id,x\n1,a\n1,changed\n2,b\n"
+    new = old + b"5,e\n"
+    assert merge_table(old, head, new, T) == b"id,x\n1,a\n1,changed\n2,b\n5,e\n"

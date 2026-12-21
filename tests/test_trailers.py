@@ -2,6 +2,7 @@ from enacit4r_contrib import Contributor, Person
 from enacit4r_contrib.trailers import (
     INSTITUTION,
     ORCID,
+    REFRESHED_FROM,
     SUBMITTED_BY,
     address,
     build_commit_message,
@@ -110,3 +111,9 @@ def test_the_id_of_the_person_is_next_to_the_submitter():
         "Submitter-id: 4f1c2d9e\n"
         "Institution: EPFL"
     )
+
+
+def test_the_trailer_of_a_refresh():
+    message = format_trailers("Merge main into contrib/x", [(REFRESHED_FROM, "9f2c")])
+    assert message == "Merge main into contrib/x\n\nRefreshed-from: 9f2c"
+    assert parse_trailers(message) == {"Refreshed-from": ["9f2c"]}

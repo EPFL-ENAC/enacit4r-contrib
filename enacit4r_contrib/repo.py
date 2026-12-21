@@ -39,8 +39,9 @@ class BranchExists(Exception):
 class BranchMoved(Exception):
     """The branch head is not the commit the edit started from.
 
-    reason: "edited" when someone changed the contribution. head_sha: the head of
-    the branch now, when the library knows it."""
+    reason: "edited" when someone changed the contribution, "refreshed" when
+    each new commit is a refresh. head_sha: the head of the branch now, when the
+    library knows it."""
 
     def __init__(
         self, branch: str, *, reason: str = "edited", head_sha: str = ""
@@ -178,6 +179,24 @@ class Repo(Protocol):
         again, and a `Path` is read just before it is sent. Return `head` and
         move nothing when there is nothing to write. Move the branch without
         force: raise `BranchMoved` when its head is no longer `head`."""
+
+    async def merge_commit(
+        self,
+        branch: str,
+        head: str,
+        base_sha: str,
+        files: Mapping[str, Source],
+        message: str,
+        *,
+        deletions: Sequence[str] = (),
+    ) -> str:
+        """Add a merge commit to `branch` and return its sha. Its tree is the
+        tree of the commit `base_sha`, with `files` written and `deletions`
+        removed. Its parents are `head`, then `base_sha`. Move the branch
+        without force: raise `BranchMoved` when its head is no longer `head`."""
+
+    async def comment(self, number: int, body: str) -> None:
+        """Add a comment to the pull request."""
 
     async def update_pull_body(self, number: int, body: str) -> None:
         """Replace the body of the pull request."""

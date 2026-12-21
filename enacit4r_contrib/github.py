@@ -186,30 +186,8 @@ class GitHubRepo:
 
         Move no ref. Skip each file whose blob sha equals `known[path]`.
         Return `parent` when there is nothing to write."""
-        known = known or {}
-        # A text file travels inside the tree request. Only a binary file needs a
-        # request of its own, one at a time. Requests stay under MAX_TREE_BYTES:
-        # each next tree builds on the one before. A request leaves as soon as it
-        # is full, so the memory holds one request and one file.
-        tree = parent
-        entries: list[dict] = []
-        size = 0
-        for path, content in files.items():
-            entry, cost = await self._entry(path, content, known.get(path))
-            if entry is None:
-                continue
-            if entries and size + cost > MAX_TREE_BYTES:
-                tree = await self._create_tree(tree, entries)
-                entries, size = [], 0
-            entries.append(entry)
-            size += cost
-        entries += [
-            {"path": p, "mode": "100644", "type": "blob", "sha": None}
-            for p in deletions
-        ]
-        if entries:
-            tree = await self._create_tree(tree, entries)
-        if tree == parent:
+        tree = await self._write_tree(parent, files, deletions, known or {})
+        if tree is None:
             return parent
         extra = {"author": {"name": author[0], "email": author[1]}} if author else {}
         commit = await self._gh.rest.git.async_create_commit(
@@ -221,6 +199,39 @@ class GitHubRepo:
             **extra,
         )
         return commit.parsed_data.sha
+
+    async def _write_tree(
+        self,
+        base: str,
+        files: Mapping[str, Source],
+        deletions: Sequence[str],
+        known: Mapping[str, str],
+    ) -> str | None:
+        """The sha of the tree `base` (a commit or a tree) with `files` and
+        without `deletions`, or None when there is nothing to write."""
+        # A text file travels inside the tree request. Only a binary file needs a
+        # request of its own, one at a time. Requests stay under MAX_TREE_BYTES:
+        # each next tree builds on the one before. A request leaves as soon as it
+        # is full, so the memory holds one request and one file.
+        tree: str | None = None
+        entries: list[dict] = []
+        size = 0
+        for path, content in files.items():
+            entry, cost = await self._entry(path, content, known.get(path))
+            if entry is None:
+                continue
+            if entries and size + cost > MAX_TREE_BYTES:
+                tree = await self._create_tree(tree or base, entries)
+                entries, size = [], 0
+            entries.append(entry)
+            size += cost
+        entries += [
+            {"path": p, "mode": "100644", "type": "blob", "sha": None}
+            for p in deletions
+        ]
+        if entries:
+            tree = await self._create_tree(tree or base, entries)
+        return tree
 
     async def _entry(
         self, path: str, content: Source, known: str | None
@@ -266,6 +277,34 @@ class GitHubRepo:
         )
         if sha == head:
             return head
+        await self._move(branch, sha)
+        return sha
+
+    async def merge_commit(
+        self,
+        branch: str,
+        head: str,
+        base_sha: str,
+        files: Mapping[str, Source],
+        message: str,
+        *,
+        deletions: Sequence[str] = (),
+    ) -> str:
+        tree = await self._write_tree(base_sha, files, deletions, {})
+        if tree is None:
+            commit = await self._gh.rest.git.async_get_commit(
+                self.owner, self.name, base_sha
+            )
+            tree = commit.json()["tree"]["sha"]
+        made = await self._gh.rest.git.async_create_commit(
+            self.owner, self.name, message=message, tree=tree, parents=[head, base_sha]
+        )
+        sha = made.parsed_data.sha
+        await self._move(branch, sha)
+        return sha
+
+    async def _move(self, branch: str, sha: str) -> None:
+        """Move `branch` to `sha`, never with force."""
         try:
             await self._gh.rest.git.async_update_ref(
                 self.owner,
@@ -277,7 +316,11 @@ class GitHubRepo:
             if e.response.status_code == 422:
                 raise BranchMoved(branch) from e
             raise
-        return sha
+
+    async def comment(self, number: int, body: str) -> None:
+        await self._gh.rest.issues.async_create_comment(
+            self.owner, self.name, number, data={"body": body}
+        )
 
     async def update_pull_body(self, number: int, body: str) -> None:
         await self._gh.rest.pulls.async_update(
