@@ -33,8 +33,7 @@ work, with tests and one error format.
    For S3 or database rows, write a class with the four methods of
    `DraftStore`.
 5. Write the hooks. `on_publish` runs the code of your current
-   publish action. `on_withdraw` is its reverse. Read
-   [Withdraw data](withdraw.md).
+   publish action. `on_withdraw` is its reverse.
 6. Write the reviewer dependency from your current auth. It returns
    the name of the reviewer, or raises 401 or 403.
 7. Mount the two routers next to the old routes. Point the frontend at

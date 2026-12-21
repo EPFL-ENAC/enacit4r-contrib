@@ -1,6 +1,12 @@
 import pytest
 
-from enacit4r_contrib.repo import BranchMoved, PullFile, blob_sha
+from enacit4r_contrib.repo import (
+    Blob,
+    BranchExists,
+    BranchMoved,
+    PullFile,
+    blob_sha,
+)
 from enacit4r_contrib.testing import FakeRepo
 
 
@@ -56,3 +62,59 @@ async def test_update_pull_body():
     repo, _ = await make()
     await repo.update_pull_body(1, "new")
     assert repo.pulls[0]["body"] == "new"
+
+
+async def test_a_commit_keeps_its_content_when_the_base_moves():
+    repo = FakeRepo(files={"a.txt": b"a"})
+    first = await repo.head("main")
+    assert await repo.head("main") == first
+    await repo.create_branch_commit("c", "main", {"n": b"n"}, "m")
+    repo.files = {"a.txt": b"A"}  # a merge, by hand
+    second = await repo.head("main")
+    assert second != first
+    assert await repo.tree(first) == {"a.txt": blob_sha(b"a")}
+    assert await repo.get_file("a.txt", ref=first) == b"a"
+    assert await repo.get_file("a.txt", ref=second) == b"A"
+    assert await repo.merge_base("main", "c") == first
+    assert await repo.merge_base(second, repo.heads["c"]) == first
+    assert await repo.tree("c") == {"a.txt": blob_sha(b"a"), "n": blob_sha(b"n")}
+    # A commit on the branch does not change where it started.
+    await repo.commit_on_branch("c", repo.heads["c"], {"n": b"N"}, "m")
+    assert await repo.merge_base("main", "c") == first
+
+
+async def test_merge_base_of_a_branch_made_from_a_branch():
+    repo, head = await make()
+    await repo.create_branch_commit("d", "c", {"x": b"x"}, "m")
+    assert await repo.merge_base("c", "d") == head
+
+
+async def test_create_branch_commit_with_start_deletions_and_sources(tmp_path):
+    repo = FakeRepo(files={"a.txt": b"a", "b.txt": b"b"})
+    start = await repo.head("main")
+    repo.files = {"a.txt": b"later"}
+    local = tmp_path / "photo"
+    local.write_bytes(b"\xff")
+    files = {"p.jpg": local, "copy.txt": Blob(blob_sha(b"b")), "t": b"t"}
+    sha = await repo.create_branch_commit(
+        "c", "main", files, "m", deletions=["b.txt"], start=start
+    )
+    assert repo.branches["c"] == {
+        "a.txt": b"a",
+        "p.jpg": b"\xff",
+        "copy.txt": b"b",
+        "t": b"t",
+    }
+    assert await repo.head("c") == sha
+    assert await repo.get_blob(blob_sha(b"\xff")) == b"\xff"
+    with pytest.raises(FileNotFoundError):
+        await repo.get_blob("0" * 40)
+    with pytest.raises(BranchExists):
+        await repo.create_branch_commit("c", "main", {}, "m")
+
+
+async def test_a_pull_from_a_fork():
+    repo, _ = await make()
+    assert (await repo.get_pull(1)).fork is False
+    repo.pulls[0]["fork"] = True
+    assert [p.fork for p in await repo.open_pulls()] == [True]

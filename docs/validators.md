@@ -50,8 +50,13 @@ your validator, and the browser.
 | `severity` | `"error"` or `"warning"`   | The default is `"error"`                      |
 
 An error blocks the submission. A warning informs the contributor and
-the reviewer, but the submission continues. `GitHubPRSink` copies each
-warning into the pull request body.
+the reviewer, but the submission continues. `PullRequestSink` copies
+each warning into the pull request body.
+
+Before your validator, the pipeline checks the caps of `Caps` (the size
+of a CSV, of a photo, and of the list of issues). If a file is over a
+cap, your validator does not run. `Pipeline(..., caps=None)` turns the
+caps off.
 
 ## Allow and skip globs
 
@@ -80,9 +85,10 @@ The intake also drops system files, for example `.DS_Store` and
 
 ## An example
 
-The eesd-modern-masonry-walls-db project has a full validator in
-[contribution.py](https://github.com/EPFL-ENAC/eesd-modern-masonry-walls-db/blob/dev/backend/modernmasonrydatabase/contribution.py).
-It compares the submission with the published dataset. This short
+The eesd-modern-masonry-walls-db project had a full Python validator in
+[contribution.py](https://github.com/EPFL-ENAC/eesd-modern-masonry-walls-db/blob/1224b12c2b76ef6c7087746305630fdb67f967a7/backend/modernmasonrydatabase/contribution.py).
+The link points to its last version: the project then moved its backend
+to Rust. It compares the submission with the published dataset. This short
 example uses the same structure:
 
 ```python

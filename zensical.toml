@@ -17,11 +17,10 @@ nav = [
     { "Sign in with Keycloak" = "sign-in.md" },
     { "Sinks" = "sinks.md" },
     { "Merge rows into a table" = "tables.md" },
+    { "Prepare the files" = "prepare.md" },
     { "Read open contributions" = "curation.md" },
     { "Drafts in storage" = "drafts.md" },
     { "Adopt the draft pattern" = "adopt.md" },
-    { "Ingest" = "ingest.md" },
-    { "Withdraw data" = "withdraw.md" },
     { "Testing" = "testing.md" },
   ] },
   { "Background" = [

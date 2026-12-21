@@ -1,4 +1,4 @@
-from enacit4r_contrib import Contributor
+from enacit4r_contrib import Contributor, Person
 from enacit4r_contrib.trailers import (
     INSTITUTION,
     ORCID,
@@ -101,3 +101,12 @@ def test_parse_trailers_accepts_no_space_or_a_tab_after_the_colon():
         "B": ["2"],
         "C": ["3"],
     }
+
+
+def test_the_id_of_the_person_is_next_to_the_submitter():
+    assert build_commit_message("T", ADA, person=Person("4f1c2d9e")) == (
+        "T\n\n"
+        "Submitted-by: Ada Lovelace <ada@example.org>\n"
+        "Submitter-id: 4f1c2d9e\n"
+        "Institution: EPFL"
+    )

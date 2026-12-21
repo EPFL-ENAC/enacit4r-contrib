@@ -61,7 +61,7 @@ address and the names.
 from fastapi import Depends
 from enacit4r_auth.services.auth import KeycloakService, User
 
-from enacit4r_contrib import contribution_router
+from enacit4r_contrib import Person, contribution_router
 from enacit4r_contrib.drafts import review_router
 from enacit4r_contrib.github import GitHubRepo
 from enacit4r_contrib.identity import github_reviewer, keycloak_github_login
@@ -82,16 +82,17 @@ def identity(user: User | None = Depends(kc.get_user_info(required=False))):
     if user is None:
         return None
     name = f"{user.first_name} {user.last_name}".strip()
-    return {"name": name, "email": user.email}
+    return Person(user.id, name, user.email)
 
 
 app.include_router(contribution_router(pipeline, allow=["*.csv"], identity=identity))
 ```
 
-The `identity` dependency returns a dict or None. The keys of the dict
-must be fields of the contributor model. If a contributor signs in,
-these values replace the same fields of the form or of the JSON field
-`contributor`.
+The `identity` dependency returns a `Person` or None. If a contributor
+signs in, the name, the e-mail address and the `fields` of the `Person`
+replace the same fields of the form or of the JSON field `contributor`.
+With an `identity`, a visitor cannot send a contribution: the router
+answers 401. Read [HTTP API](http-api.md#who-submits).
 
 ## Wire the frontend
 

@@ -9,8 +9,8 @@ an upload from the browser, checks it with the rules of the project, and sends i
 not an app: other repos (resslab-hub, eesd-modern-masonry-walls-db, ...) install it as a git
 dependency pinned by tag. A change in the public API can break them.
 
-The repo also ships two composite GitHub actions, `ingest/` and `withdraw/`. The data repositories
-use them after a merge.
+The pull request of a contribution holds the final files: the rows at the end of the main tables,
+and the other files at their real paths. No action runs after the merge.
 
 ## Commands
 
@@ -37,29 +37,33 @@ A contribution goes through: intake, validation, sink, then a human decision.
   limit, the temporary folder of each request, and the background jobs.
 - `bundle.py` (`read_upload`): reads loose files, zip and tar.gz. The upload is untrusted and its
   paths end up in a git commit, so path safety and size caps live here.
-- `pipeline.py`: the core types (`Bundle`, `Contributor`, `Validator`, `Sink`, `Receipt`) and
-  `Pipeline`. The project gives the validator. `Pipeline.submit` validates again, then refuses with
-  `QueueFull` if too many contributions wait.
+- `pipeline.py`: the core types (`Bundle`, `Contributor`, `Person`, `Validator`, `Sink`, `Receipt`,
+  `Refused`) and `Pipeline`. The project gives the validator. `Pipeline.submit` runs the caps
+  (`caps.py`, empty functions until guilbep fills them), validates again, then refuses with
+  `QueueFull` if too many contributions wait, in all or for one `Person`.
 - `issues.py`: `Issue` and `Report`, the one problem format for browser, backend and CI. Only
   `error` issues block a submission, `warning` issues do not.
 
 There are two sinks, one per pattern:
 
-- Pull request: `sinks.GitHubPRSink` makes one branch, one commit and one PR. It talks to the `Repo`
-  protocol (`repo.py`). `github.GitHubRepo` is the real one, `testing.FakeRepo` is the one in
-  memory. `tables.py` merges CSV rows into a main table inside the PR, and `lfs.py` uploads tracked
-  files to Git LFS and commits their pointers.
+- Pull request: `sinks.PullRequestSink` makes one branch, one commit and one PR. It talks to the
+  `Repo` protocol (`repo.py`). `github.GitHubRepo` is the real one, `testing.FakeRepo` is the one
+  in memory. Only `github.py` knows GitHub: the host can change one day (GitLab). The project gives
+  `prepare` (`prepare.py`), which makes the final files from the upload, the base branch at one
+  commit (`Base`) and the ids in use (`Taken`). The default `merge_tables` adds the rows to the
+  tables of `.contrib.toml` (`tables.py`). `ingest.Plan` helps a custom `prepare` and writes
+  nothing. `lfs.py` uploads tracked files to Git LFS and commits their pointers. `propose` opens a
+  pull request that is not a contribution, like a withdrawal.
 - Draft in storage: `drafts.DraftSink` saves to a `DraftStore`. `Review` and `review_router` do the
   admin decisions, along `TRANSITIONS`.
 
 After the PR is open, git itself holds the data about the contribution. The submitter is in the
 trailers of the commit message (`trailers.py`), not in the commit author, because the contributor is
 not a verified GitHub user. `contributions.open_contributions` reads these trailers back, and finds
-the PRs by their branch prefix (`contrib/`). `GitHubPRSink.open_count` uses the same prefix.
+the PRs by their branch prefix (`contrib/`), without the forks. `PullRequestSink.open_count` uses
+the same prefix. The owner of a contribution is its `Submitter-id` trailer (`Person.id`).
 
-After the merge, the `ingest` action runs the command of the project once per submission folder.
-`ingest.py` has the Python helpers for that command (`Plan` checks every change before the first
-write). `withdraw/withdraw.sh` sources `ingest/common.sh`, so a change there touches both actions.
+The design of 0.10.0 and 1.0.0 is in `docs/research/design-1.0.md`, with the split in steps.
 
 ## Things to know before a change
 
@@ -73,17 +77,20 @@ write). `withdraw/withdraw.sh` sources `ingest/common.sh`, so a change there tou
   `sorted(bundle.items())`.
 - GitHub limits the requests that create content (about 80 per minute). `commit_tree` sends text
   files inside the tree request for this reason. Don't go back to one request per file.
-- The rate limit, the jobs and the role cache (`identity.py`) live in the memory of the process. A
-  restart loses them, and replicas don't share them.
+- The rate limit, the jobs, the role cache (`identity.py`) and the lock of `PullRequestSink` live in
+  the memory of the process. A restart loses them, and replicas don't share them. Two replicas can
+  give the same counter id to two pull requests.
+- The sink refuses a path with a part that starts with a dot, and the `protected` patterns. A
+  contribution is a branch of the data repository itself, so a stranger who writes a workflow can
+  read its secrets. Don't relax this check.
 - The project hooks `on_publish` and `on_withdraw` run before the state is saved, so a failure
   keeps the old state. `on_submit` and `on_change` run after, and their errors are only logged.
-- The tests of the actions run the real bash scripts against a local bare git repo and a fake `gh`.
 
 ## Docs and releases
 
 - The docs are in `docs/`, the nav is in `zensical.toml`. Add a new page to the nav by hand.
 - For a release, change the version in `pyproject.toml`, `uv.lock`, `CHANGELOG.md`, and in the
-  examples of `README.md`, `docs/getting-started.md`, `docs/ingest.md` and `docs/withdraw.md`.
+  examples of `README.md` and `docs/getting-started.md`.
 - Tags have no `v` (`0.9.0`). The `v*` tag filter in `ci.yml` does not match them.
 
 ## Worktrees (wtx)

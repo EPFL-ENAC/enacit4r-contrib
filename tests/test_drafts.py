@@ -7,7 +7,13 @@ import pytest
 from fastapi import FastAPI, Header, HTTPException
 from pydantic import BaseModel
 
-from enacit4r_contrib import Contributor, Issue, Pipeline, Report, contribution_router
+from enacit4r_contrib import (
+    Contributor,
+    Issue,
+    Pipeline,
+    Report,
+    contribution_router,
+)
 from enacit4r_contrib.drafts import (
     Draft,
     DraftSink,
@@ -18,6 +24,7 @@ from enacit4r_contrib.drafts import (
     review_router,
     secret_id,
 )
+from enacit4r_contrib.pipeline import Person as SignedIn
 
 PERSON = {"name": "Ada Lovelace", "email": "ada@example.org", "institution": "EPFL"}
 BUNDLE = {"a.csv": b"a,b\n1,2\n", "sub/b.csv": b"x\n"}
@@ -81,6 +88,18 @@ async def test_accept_then_publish(tmp_path):
     assert (await store.load(id_)).state == State.PUBLISHED
     assert changes == [State.ACCEPTED, State.PUBLISHED]
     assert await DraftSink(store).open_count() == 0
+
+
+async def test_a_draft_takes_a_person_but_has_no_owner(tmp_path):
+    store = FolderDraftStore(tmp_path)
+    sink = DraftSink(store)
+    ada = Contributor(**PERSON)
+    person = SignedIn("ada-1", "Ada", "ada@example.org")
+    receipt = await sink.submit(BUNDLE, ada, Report([]), person=person)
+    assert (await store.load(receipt.id)).contributor == ada
+    assert await sink.open_count() == 1
+    # The cap per account does not hold for the drafts.
+    assert await sink.open_count("ada-1") == 0
 
 
 async def test_publish_from_submitted_is_refused(tmp_path):

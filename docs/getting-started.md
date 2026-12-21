@@ -2,8 +2,8 @@
 
 This page tells you how to add enacit4r-contrib to a FastAPI backend.
 At the end, your backend has two endpoints: one checks an upload, and
-one submits it as a GitHub pull request. If you already have the GitHub
-App, the work takes approximately 15 minutes.
+one submits it as a pull request on your data repository. If you
+already have the GitHub App, the work takes approximately 15 minutes.
 
 ## Install the library
 
@@ -45,7 +45,7 @@ from fastapi import FastAPI
 
 from enacit4r_contrib import Bundle, Issue, Pipeline, contribution_router
 from enacit4r_contrib.github import GitHubRepo
-from enacit4r_contrib.sinks import GitHubPRSink
+from enacit4r_contrib.sinks import PullRequestSink
 
 ALLOW = ["data.csv", "curves/*.csv"]
 
@@ -62,7 +62,7 @@ repo = GitHubRepo(
     private_key=os.environ["GITHUB_APP_PRIVATE_KEY"],
     installation_id=int(os.environ["GITHUB_APP_INSTALLATION_ID"]),
 )
-sink = GitHubPRSink(repo, base="main", reviewers=["curator-login"])
+sink = PullRequestSink(repo, base="main", reviewers=["curator-login"])
 pipeline = Pipeline(validate, sink, max_open=25)
 
 app = FastAPI()
@@ -72,6 +72,26 @@ app.include_router(contribution_router(pipeline, allow=ALLOW), prefix="/api")
 The [GitHub App](github-app.md) page tells you how to get the three
 settings. The [Validators](validators.md) page tells you how to write
 real rules.
+
+## List the tables of the data repository
+
+The sink adds the rows of the upload to the main tables in the pull
+request. Put the list of the tables in a file `.contrib.toml`, at the
+root of the data repository, and merge it before the backend starts:
+
+```toml
+[[tables]]
+path = "data.csv"
+id_column = "id"
+```
+
+The paths of the upload are the paths in the data repository, after the
+intake removes a top folder that all the files share (read
+[Validators](validators.md#the-top-folder-strip)). Thus `data.csv` of the
+upload goes at the end of `data.csv`, and `curves/A1.csv` goes at its own
+path. Read
+[Merge rows into a table](tables.md), and
+[Prepare the files](prepare.md) when your project gives the ids.
 
 ## Switch contributions off
 

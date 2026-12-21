@@ -28,7 +28,7 @@ flowchart LR
    function that returns a list of problems. The library calls each
    problem an `Issue`.
 3. Sink: a sink stores a valid contribution for review. The library
-   gives `GitHubPRSink`, which opens a GitHub pull request, and
+   gives `PullRequestSink`, which opens a pull request, and
    `DraftSink`, which saves a draft in storage.
 4. Decision: a person reviews the contribution and accepts or refuses
    it. For drafts, `Review` and `review_router` record the decision.
@@ -40,7 +40,7 @@ The difference is only the sink.
 
 | Pattern            | Sink                                  | Decision                    |
 | ------------------ | ------------------------------------- | --------------------------- |
-| Pull request       | `GitHubPRSink`: a branch and a PR     | A GitHub review and a merge |
+| Pull request       | `PullRequestSink`: a branch and a PR  | A GitHub review and a merge |
 | Draft in storage   | `DraftSink`: a folder, S3, a database | An admin action: `Review`   |
 
 The two patterns are ready to use. [Drafts in storage](drafts.md)
@@ -76,8 +76,10 @@ each project.
   browser client.
 - [GitHub App](github-app.md): create the App that opens the pull
   requests.
-- [Sinks](sinks.md): what `GitHubPRSink` writes, and how to write a
-  different sink.
+- [Sinks](sinks.md): what `PullRequestSink` writes, the paths that it
+  never writes, and how to write a different sink.
+- [Prepare the files](prepare.md): make the final files of a
+  contribution, give the ids, and open a withdrawal.
 - [Merge rows into a table](tables.md): add the rows of a contribution
   to the main CSV in the pull request.
 - [Read open contributions](curation.md): list the open pull requests
@@ -86,8 +88,6 @@ each project.
   review.
 - [Drafts in storage](drafts.md): drafts, an admin review, and publication.
 - [Adopt the draft pattern](adopt.md): move your own upload code to the library.
-- [Ingest](ingest.md): fold a merged contribution into your data.
-- [Withdraw data](withdraw.md): take accepted data out of your dataset.
 - [Testing](testing.md): test your integration without GitHub.
 - [Contribution pipelines in five projects](research/contribution-pipelines.md):
   the study that gave the design.

@@ -5,7 +5,7 @@ import zipfile
 
 import pytest
 
-from enacit4r_contrib.bundle import BundleError, FileBundle, read_upload
+from enacit4r_contrib.bundle import BundleError, FileBundle, read_upload, source
 from enacit4r_contrib.issues import Issue
 
 ALLOW = ["*.csv", "*.zip"]
@@ -291,3 +291,13 @@ def test_file_bundle_reads_only_the_file_asked(tmp_path):
     bundle.add("a.csv", b"1")
     bundle.path("a.csv").unlink()  # reading it now would fail
     assert "a.csv" in bundle and list(bundle) == ["a.csv"] and len(bundle) == 1
+
+
+def test_source_gives_the_bytes_or_the_local_file(tmp_path):
+    bundle = FileBundle(tmp_path)
+    bundle.add("a.jpg", b"1")
+    assert source(bundle, "a.jpg") == bundle.path("a.jpg")
+    assert source({"a.jpg": b"1"}, "a.jpg") == b"1"
+    for empty in ({}, FileBundle(tmp_path)):
+        with pytest.raises(KeyError):
+            source(empty, "a.jpg")

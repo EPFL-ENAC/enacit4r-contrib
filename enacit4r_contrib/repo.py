@@ -2,8 +2,9 @@
 `testing.FakeRepo` fakes it in memory."""
 
 import hashlib
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Protocol
 
 # GitHub repository roles, from the lowest to the highest.
@@ -13,6 +14,26 @@ ROLES = ("none", "read", "triage", "write", "maintain", "admin")
 def blob_sha(data: bytes) -> str:
     """The git blob id of `data`, the same as `git hash-object`."""
     return hashlib.sha1(b"blob %d\0" % len(data) + data).hexdigest()
+
+
+@dataclass(frozen=True)
+class Blob:
+    """A file that the repository already has. Nothing is sent again."""
+
+    sha: str
+
+
+Source = bytes | Path | Blob
+"""The content of a file to write: its bytes, the local file that holds it, or
+a blob of the repository."""
+
+
+class BranchExists(Exception):
+    """`create_branch_commit` found a branch with this name."""
+
+    def __init__(self, branch: str) -> None:
+        super().__init__(f"branch {branch} already exists")
+        self.branch = branch
 
 
 class BranchMoved(Exception):
@@ -52,6 +73,7 @@ class PullInfo:
     base_ref: str
     created_at: str
     updated_at: str
+    fork: bool  # the branch is in another repository. The host class works it out
 
 
 @dataclass(frozen=True)
@@ -82,40 +104,56 @@ class Contribution:
     trailers: dict[str, list[str]]
     submitter_name: str
     submitter_email: str
+    submitter_id: str = ""  # `Person.id`, empty when the project has no `identity`
 
 
 class Repo(Protocol):
-    """The write part is what a submission needs.
+    """What the library asks from a git host. Only the class of the host knows
+    its API. A `ref` is a branch or a commit sha.
 
-    The reads part is optional. A curation page uses it:
-    `open_pulls(base=None, *, limit=100) -> list[PullInfo]`,
-    `get_pull(number) -> PullInfo`,
-    `pull_commits(number) -> list[CommitInfo]`,
-    `pull_comments(number) -> list[CommentInfo]` and
-    `list_dir(path, ref=None) -> list[str]` (the file names at `path`).
-    `contributions.open_contributions` needs `open_pulls` and `pull_commits`."""
+    One read is optional, because only a curation page uses it:
+    `list_dir(path, ref=None) -> list[str]` (the file names at `path`)."""
+
+    async def head(self, branch: str) -> str:
+        """The sha of the last commit of `branch`."""
+
+    async def merge_base(self, base: str, head: str) -> str:
+        """The last commit that the two have in common."""
+
+    async def tree(self, ref: str) -> Mapping[str, str]:
+        """Each file path at `ref`, with its blob sha. Raise when the host
+        does not give the full list."""
 
     async def get_file(self, path: str, ref: str | None = None) -> bytes:
-        """The file's bytes at `ref` (default: the default branch)."""
+        """The file's bytes at `ref` (default: the default branch). Raise
+        FileNotFoundError."""
+
+    async def get_blob(self, sha: str) -> bytes:
+        """The bytes of the blob `sha`, as `tree` gives it."""
 
     async def create_branch_commit(
         self,
         branch: str,
         base: str,
-        files: dict[str, bytes],
+        files: Mapping[str, Source],
         message: str,
+        *,
+        deletions: Sequence[str] = (),
+        start: str | None = None,
     ) -> str:
-        """Create `branch` from the head of `base` with one commit that adds
-        `files` (path -> bytes, text or binary). The authenticated identity
-        (the App or the token owner) is the author: a contributor is not a
-        verified GitHub user, so they are named in the message trailers only.
-        Return the commit sha."""
+        """Create `branch` with one commit that writes `files` and removes
+        `deletions`. The commit is on top of the commit `start`. None is the
+        head of `base`. The authenticated identity (the App or the token owner)
+        is the author: a contributor is not a verified user of the host, so they
+        are named in the message trailers only. Read a `Path` just before it is
+        sent, one at a time. Return the commit sha. Raise `BranchExists`, and
+        then change nothing on that branch."""
 
     async def open_pull(self, branch: str, base: str, title: str, body: str) -> PullRef:
         """Open a pull request from `branch` into `base`."""
 
     async def request_reviewers(self, number: int, logins: list[str]) -> None:
-        """Ask these GitHub users to review the pull request."""
+        """Ask these users of the host to review the pull request."""
 
     async def commit_on_branch(
         self,
@@ -141,6 +179,21 @@ class Repo(Protocol):
 
     async def open_pull_heads(self) -> list[str]:
         """The head branch names of every open pull request."""
+
+    async def open_pulls(
+        self, base: str | None = None, *, limit: int = 100
+    ) -> list[PullInfo]:
+        """The open pull requests into `base` (default: into each branch),
+        newest first, at most `limit`."""
+
+    async def get_pull(self, number: int) -> PullInfo:
+        """One pull request, open or closed."""
+
+    async def pull_commits(self, number: int) -> list[CommitInfo]:
+        """The commits of the pull request, the oldest first."""
+
+    async def pull_comments(self, number: int) -> list[CommentInfo]:
+        """The comments on the pull request that are not on a line of the diff."""
 
     async def delete_branch(self, branch: str) -> None:
         """Delete the branch (cleanup after a failed submission)."""

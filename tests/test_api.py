@@ -6,12 +6,34 @@ import httpx
 import pytest
 from fastapi import FastAPI
 
-from enacit4r_contrib import Issue, Pipeline, contribution_router
-from enacit4r_contrib.bundle import MAX_FILE_BYTES, MAX_TOTAL_BYTES
-from enacit4r_contrib.sinks import GitHubPRSink
+from enacit4r_contrib import (
+    Contributor,
+    Issue,
+    Person,
+    Pipeline,
+    Report,
+    contribution_router,
+)
+from enacit4r_contrib.bundle import MAX_FILE_BYTES, MAX_TOTAL_BYTES, source
+from enacit4r_contrib.prepare import Changes
+from enacit4r_contrib.sinks import PullRequestSink
 from enacit4r_contrib.testing import FakeRepo
 
 PERSON = {"name": "Ada", "email": "ada@example.org", "institution": "EPFL"}
+TABLES = {".contrib.toml": b'[[tables]]\npath = "table.csv"\n', "table.csv": b"id\n"}
+
+
+async def as_is(bundle, base, taken):
+    """Each file of the upload at its own path."""
+    return Changes({p: source(bundle, p) for p in bundle})
+
+
+def fake(**kwargs):
+    return FakeRepo(files=dict(TABLES), **kwargs)
+
+
+def sink(repo, prepare=as_is):
+    return PullRequestSink(repo, base="main", prepare=prepare)
 
 
 async def validate(bundle):
@@ -27,9 +49,10 @@ def files(*names):
     return [("files", (n, b"a,b\n1,2\n", "text/csv")) for n in names]
 
 
-def make(repo=None, max_open=25, **kw):
-    repo = repo or FakeRepo()
-    pipeline = Pipeline(validate, GitHubPRSink(repo, base="main"), max_open=max_open)
+def make(repo=None, max_open=25, prepare=as_is, **kw):
+    repo = repo or fake()
+    s = sink(repo, prepare=prepare)
+    pipeline = Pipeline(validate, s, max_open=max_open)
     app = FastAPI()
     app.include_router(contribution_router(pipeline, allow=["*.csv"], **kw))
     client = httpx.AsyncClient(transport=httpx.ASGITransport(app), base_url="http://t")
@@ -80,10 +103,7 @@ async def test_contribution_success_opens_a_pr():
     assert r.status_code == 201, r.text
     body = r.json()
     assert body["valid"] is True and body["url"] == repo.pulls[0]["url"]
-    assert set(repo.commits[0]["files"]) == {
-        f"submissions/{body['id']}/good.csv",
-        f"submissions/{body['id']}/warn.csv",
-    }
+    assert set(repo.commits[0]["files"]) == {"good.csv", "warn.csv"}
 
 
 async def test_invalid_contribution_is_422_and_opens_no_pr():
@@ -140,14 +160,14 @@ async def test_rate_limit():
 
 
 async def test_queue_full_is_429():
-    repo = FakeRepo(pulls=[{"branch": "contrib/old", "open": True}])
+    repo = fake(pulls=[{"branch": "contrib/old", "open": True}])
     client, _ = make(repo, max_open=1)
     r = await client.post("/contributions", data=PERSON, files=files("good.csv"))
     assert r.status_code == 429 and "wait for review" in r.json()["detail"]
 
 
 async def test_sink_failure_is_502():
-    client, _ = make(FakeRepo(fail_on="open_pull"))
+    client, _ = make(fake(fail_on="open_pull"))
     r = await client.post("/contributions", data=PERSON, files=files("good.csv"))
     assert r.status_code == 502
     assert r.json()["detail"].startswith("Could not open the review request")
@@ -181,10 +201,7 @@ async def test_nested_paths_keep_their_folders():
         "/contributions", data=PERSON, files=files("walls/01/a.csv", "walls/02/b.csv")
     )
     assert r.status_code == 201, r.text
-    assert set(repo.commits[0]["files"]) == {
-        f"submissions/{r.json()['id']}/01/a.csv",
-        f"submissions/{r.json()['id']}/02/b.csv",
-    }
+    assert set(repo.commits[0]["files"]) == {"01/a.csv", "02/b.csv"}
 
 
 async def test_validate_answers_503_when_the_validator_fails():
@@ -192,7 +209,7 @@ async def test_validate_answers_503_when_the_validator_fails():
         raise RuntimeError("dataset unreachable")
 
     app = FastAPI()
-    pipeline = Pipeline(broken, GitHubPRSink(FakeRepo(), base="main"))
+    pipeline = Pipeline(broken, sink(fake()))
     app.include_router(contribution_router(pipeline, allow=["*.csv"]))
     client = httpx.AsyncClient(transport=httpx.ASGITransport(app), base_url="http://t")
     r = await client.post("/validate", files=files("good.csv"))
@@ -201,8 +218,8 @@ async def test_validate_answers_503_when_the_validator_fails():
 
 
 async def test_skipped_files_show_in_the_answer_and_the_pr():
-    repo = FakeRepo()
-    pipeline = Pipeline(validate, GitHubPRSink(repo, base="main"))
+    repo = fake()
+    pipeline = Pipeline(validate, sink(repo))
     app = FastAPI()
     app.include_router(contribution_router(pipeline, allow=["*.csv"], skip=["*.jpg"]))
     client = httpx.AsyncClient(transport=httpx.ASGITransport(app), base_url="http://t")
@@ -211,7 +228,7 @@ async def test_skipped_files_show_in_the_answer_and_the_pr():
     assert r.status_code == 201
     assert [i["file"] for i in r.json()["issues"]] == ["photo.jpg"]
     assert "photo.jpg" in repo.pulls[0]["body"]
-    assert list(repo.commits[0]["files"]) == [f"submissions/{r.json()['id']}/good.csv"]
+    assert list(repo.commits[0]["files"]) == ["good.csv"]
 
 
 async def test_contributor_json_field_is_accepted():
@@ -254,39 +271,113 @@ async def test_no_state_route_without_public_state():
     assert r.status_code in (404, 405)
 
 
-async def test_identity_overrides_form_name_and_email():
-    def identity():
-        return {"name": "Grace", "email": "grace@example.org"}
+def signed_in(person):
+    async def identity():
+        return person
 
-    client, repo = make(identity=identity)
+    return identity
+
+
+async def test_identity_overrides_form_name_email_and_fields():
+    grace = Person(
+        "g-1", "Grace", "grace@example.org", fields={"institution": "ETH Zurich"}
+    )
+    client, repo = make(identity=signed_in(grace))
     r = await client.post("/contributions", data=PERSON, files=files("good.csv"))
     assert r.status_code == 201, r.text
-    assert repo.pulls[0]["title"] == "Data contribution: Grace (EPFL)"
-    assert "grace@example.org" in repo.commits[0]["message"]
-    assert "ada@example.org" not in repo.commits[0]["message"]
+    assert repo.pulls[0]["title"] == "Data contribution: Grace (ETH Zurich)"
+    message = repo.commits[0]["message"]
+    assert "grace@example.org" in message and "ada@example.org" not in message
+    assert "Submitter-id: g-1" in message
 
 
-async def test_identity_none_keeps_form_values():
-    client, repo = make(identity=lambda: None)
+async def test_with_identity_a_visitor_gets_401():
+    client, repo = make(identity=signed_in(None))
     r = await client.post("/contributions", data=PERSON, files=files("good.csv"))
-    assert r.status_code == 201, r.text
-    assert repo.pulls[0]["title"] == "Data contribution: Ada (EPFL)"
-    assert "ada@example.org" in repo.commits[0]["message"]
+    assert r.status_code == 401 and repo.pulls == []
+    # /validate stays open to each visitor.
+    assert (await client.post("/validate", files=files("good.csv"))).status_code == 200
+
+
+async def test_a_person_who_is_not_a_contributor_gets_403():
+    client, repo = make(identity=signed_in(Person("p-1", contributor=False)))
+    r = await client.post("/contributions", data=PERSON, files=files("good.csv"))
+    assert r.status_code == 403 and repo.pulls == []
 
 
 async def test_blank_identity_value_keeps_form_value():
-    client, repo = make(identity=lambda: {"name": " ", "email": None})
+    client, repo = make(identity=signed_in(Person("p-1", name=" ")))
     r = await client.post("/contributions", data=PERSON, files=files("good.csv"))
     assert r.status_code == 201, r.text
     assert repo.pulls[0]["title"] == "Data contribution: Ada (EPFL)"
+
+
+async def test_without_identity_no_trailer_of_the_owner():
+    client, repo = make()
+    r = await client.post("/contributions", data=PERSON, files=files("good.csv"))
+    assert r.status_code == 201
+    assert "Submitter-id" not in repo.commits[0]["message"]
+
+
+async def test_the_cap_per_account_is_429():
+    repo = fake()
+    client, _ = make(repo, identity=signed_in(Person("p-1")))
+    s = sink(repo)
+    for i in range(5):
+        bundle = {f"{i}.csv": b"x"}
+        await s.submit(bundle, Contributor(**PERSON), Report([]), person=Person("p-1"))
+    r = await client.post("/contributions", data=PERSON, files=files("good.csv"))
+    assert r.status_code == 429 and "your contributions" in r.json()["detail"]
+
+
+async def test_a_refusal_of_the_sink_is_422_with_its_issues():
+    repo = fake()
+    repo.files["good.csv"] = b"old"
+    client, _ = make(repo)
+    r = await client.post(
+        "/contributions", data=PERSON, files=files("good.csv", "warn.csv")
+    )
+    assert r.status_code == 422
+    assert r.json()["valid"] is False
+    assert r.json()["issues"] == [
+        {
+            "message": "This file already exists in the data repository",
+            "file": "good.csv",
+            "row": None,
+            "column": None,
+            "value": None,
+            "severity": "error",
+        }
+    ]
+    assert repo.pulls == []
+
+
+async def test_a_duplicate_id_is_422_with_the_default_prepare():
+    from enacit4r_contrib.prepare import merge_tables
+
+    repo = fake()
+    repo.files["table.csv"] = b"a,b\n1,9\n"
+    repo.files[".contrib.toml"] = b'[[tables]]\npath = "table.csv"\nid_column = "a"'
+    client, _ = make(repo, prepare=merge_tables)
+    r = await client.post("/contributions", data=PERSON, files=files("table.csv"))
+    assert r.status_code == 422, r.text
+    (issue,) = r.json()["issues"]
+    assert issue["message"] == "Identifier 1 already exists in the data repository"
+    assert (issue["file"], issue["row"]) == ("table.csv", 2)
+
+
+async def test_no_contrib_toml_is_502():
+    client, repo = make(FakeRepo())
+    r = await client.post("/contributions", data=PERSON, files=files("good.csv"))
+    assert r.status_code == 502 and repo.pulls == []
 
 
 # Files on disk: each request writes to its own folder in `tmpdir`, then removes it.
 
 
 def _disk(tmp_path, repo=None, check=validate, **kw):
-    repo = repo or FakeRepo()
-    pipeline = Pipeline(check, GitHubPRSink(repo, base="main"))
+    repo = repo or fake()
+    pipeline = Pipeline(check, sink(repo))
     app = FastAPI()
     app.include_router(
         contribution_router(pipeline, allow=["*.csv"], tmpdir=str(tmp_path), **kw)
@@ -310,9 +401,7 @@ async def test_the_validator_reads_files_from_disk_then_they_are_removed(tmp_pat
     assert list(tmp_path.iterdir()) == []
     r = await client.post("/contributions", data=PERSON, files=files("good.csv"))
     assert r.status_code == 201
-    assert repo.commits[0]["files"][f"submissions/{r.json()['id']}/good.csv"] == (
-        b"a,b\n1,2\n"
-    )
+    assert repo.commits[0]["files"]["good.csv"] == b"a,b\n1,2\n"
     assert list(tmp_path.iterdir()) == []
 
 
@@ -337,7 +426,7 @@ async def test_the_files_are_removed_when_a_request_fails(tmp_path, case):
     async def broken(bundle):
         raise RuntimeError("down")
 
-    repo = FakeRepo(fail_on="open_pull") if case == "sink fails" else None
+    repo = fake(fail_on="open_pull") if case == "sink fails" else None
     check = broken if case == "validator fails" else validate
     kw = {"max_total_bytes": 10} if case == "too large" else {}
     client, _ = _disk(tmp_path, repo, check=check, **kw)

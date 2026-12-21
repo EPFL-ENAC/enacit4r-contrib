@@ -18,8 +18,10 @@ from enacit4r_contrib.lfs import (
     pointer,
     tracked,
 )
-from enacit4r_contrib.sinks import GitHubPRSink
+from enacit4r_contrib.sinks import PullRequestSink
 from enacit4r_contrib.testing import FakeRepo
+
+TABLES = {".contrib.toml": b'[[tables]]\npath = "data.csv"\n', "data.csv": b"id\n"}
 
 URL = "https://lfs.example/api/org/data"
 PHOTO = b"\xff\xd8 a jpeg"
@@ -173,19 +175,17 @@ async def test_storage_on_another_host_gets_no_credentials():
 
 async def test_the_sink_commits_the_pointer():
     server = FakeLfs()
-    repo = FakeRepo()
-    sink = GitHubPRSink(
-        repo, base="main", today=lambda: date(2026, 12, 9), lfs=store(server)
+    repo = FakeRepo(files=dict(TABLES))
+    sink = PullRequestSink(
+        repo, base="main", today=lambda: date(2026, 12, 9), lfs=store(server, ["*.jpg"])
     )
     ada = Contributor(name="Ada", email="ada@example.org", institution="EPFL")
 
-    receipt = await sink.submit(
-        {"photo.jpg": PHOTO, "data.csv": b"id\n"}, ada, Report([])
-    )
+    await sink.submit({"photo.jpg": PHOTO, "data.csv": b"id\n1\n"}, ada, Report([]))
 
     files = repo.commits[0]["files"]
-    assert files[f"submissions/{receipt.id}/photo.jpg"] == pointer(PHOTO)
-    assert files[f"submissions/{receipt.id}/data.csv"] == b"id\n"
+    assert files["photo.jpg"] == pointer(PHOTO)
+    assert files["data.csv"] == b"id\n1\n"
     assert server.objects[OID] == PHOTO
 
 
@@ -327,16 +327,16 @@ async def test_objects_go_in_groups_with_fresh_credentials(tmp_path):
 
 async def test_the_sink_streams_a_file_bundle(tmp_path):
     server = FakeLfs()
-    repo = FakeRepo()
-    sink = GitHubPRSink(repo, base="main", lfs=store(server))
+    repo = FakeRepo(files=dict(TABLES))
+    sink = PullRequestSink(repo, base="main", lfs=store(server, ["*.jpg"]))
     bundle = FileBundle(tmp_path)
     bundle.add("photo.jpg", PHOTO)
-    bundle.add("data.csv", b"id\n")
+    bundle.add("data.csv", b"id\n1\n")
     ada = Contributor(name="Ada", email="ada@example.org", institution="EPFL")
 
-    receipt = await sink.submit(bundle, ada, Report([]))
+    await sink.submit(bundle, ada, Report([]))
 
     files = repo.commits[0]["files"]
-    assert files[f"submissions/{receipt.id}/photo.jpg"] == pointer(PHOTO)
-    assert files[f"submissions/{receipt.id}/data.csv"] == b"id\n"
+    assert files["photo.jpg"] == pointer(PHOTO)
+    assert files["data.csv"] == b"id\n1\n"
     assert server.objects[OID] == PHOTO

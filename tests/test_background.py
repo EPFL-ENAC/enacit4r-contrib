@@ -240,3 +240,18 @@ async def test_the_jobs_route_and_the_state_route_live_together(tmp_path):
     # The one path that the two routes match goes to the state route, as before.
     r = await client.get("/contributions/jobs/state")
     assert r.json() == {"id": "jobs", "state": "open"}
+
+
+async def test_a_refusal_of_the_sink_is_done_with_422_and_its_issues(tmp_path):
+    from enacit4r_contrib import Issue, Refused
+
+    class RefusingSink(BlockingSink):
+        async def submit(self, bundle, contributor, report):
+            raise Refused([Issue("This path is protected", file="good.csv")])
+
+    client, _ = make(tmp_path, RefusingSink())
+    job = (await post(client, "good.csv")).json()["job"]
+    body = await done(client, job)
+    assert body["status"] == 422 and body["result"]["valid"] is False
+    assert body["result"]["issues"][0]["message"] == "This path is protected"
+    assert list(tmp_path.iterdir()) == []

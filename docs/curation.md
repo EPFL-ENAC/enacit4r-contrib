@@ -2,7 +2,7 @@
 
 A curator reviews the open contributions before a merge. This page tells
 you how to read them for a curation page. Each contribution is an open
-pull request that `GitHubPRSink` made.
+pull request that `PullRequestSink` made.
 
 ## Get the list
 
@@ -28,9 +28,14 @@ Each item is a `Contribution`. It has these fields.
 | `trailers`        | The trailers of the first commit with `Submitted-by`    |
 | `submitter_name`  | The name in the first `Submitted-by` value              |
 | `submitter_email` | The email in the first `Submitted-by` value             |
+| `submitter_id`    | The first `Submitter-id` value of the same commit, or `""` |
 
 If no commit has a `Submitted-by` trailer, `trailers` is empty. Then the
-name and the email are empty strings.
+name and the email are empty strings. A later commit cannot change the
+submitter: only the first commit with a `Submitted-by` counts.
+
+The function leaves out a pull request from a fork (`PullInfo.fork`). In
+a fork, each person can write the trailers that they want.
 
 Set `branch_prefix=""` to get all open pull requests. Set `limit` to read
 more or fewer pull requests. The default is 100.

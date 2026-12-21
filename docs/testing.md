@@ -1,8 +1,8 @@
 # Testing
 
 Your tests must not open real pull requests on GitHub. The library
-gives `FakeRepo`, a repository in memory. Give it to `GitHubPRSink` in
-place of `GitHubRepo`. Then your tests run the real router, your real
+gives `FakeRepo`, a repository in memory. Give it to `PullRequestSink`
+in place of `GitHubRepo`. Then your tests run the real router, your real
 validator, and the real sink, without network access.
 
 ## What FakeRepo records
@@ -14,8 +14,8 @@ what it did in a public attribute:
 | ----------- | --------------------------------------------------------- |
 | `files`     | The default branch, as `path: bytes`. You can fill it.    |
 | `branches`  | Each branch that a commit made                            |
-| `commits`   | Each commit, with `branch`, `base`, `message`, `files`    |
-| `pulls`     | Each pull request, with `title`, `body`, `url`, `open`    |
+| `commits`   | Each commit, with `branch`, `base`, `message`, `files`, `deletions` |
+| `pulls`     | Each pull request, with `title`, `body`, `url`, `open`, and `fork` if you set it |
 | `reviewers` | The reviewers for each pull request number                |
 | `deleted`   | The branches that the sink deleted                        |
 | `heads`     | The last commit sha of each branch                        |
@@ -25,6 +25,21 @@ what it did in a public attribute:
 `heads`. It raises `BranchMoved` when `head` is not `heads[branch]`.
 `update_pull_body` changes the body in `pulls`. `pull_files` gives
 the files of the branch that are not the same as in the base branch.
+
+`FakeRepo` also fakes the reads of the base branch: `head`, `tree`,
+`get_blob` and `merge_base`. Each commit keeps its files, so a `Base` at
+one commit does not change. To fake a merge, give `files` a new value:
+the head of the default branch then moves.
+
+```python
+pull = repo.pulls[0]
+repo.files = dict(repo.branches[pull["branch"]])  # the merge of a contribution
+pull["open"] = False
+```
+
+The base branch must have a `.contrib.toml`. Put it in `files`, with the
+tables. To fake a pull request from a fork, set `repo.pulls[0]["fork"] =
+True`.
 
 To test a failure, set `fail_on` to the name of a method, for example
 `fail_on="open_pull"`. That method then raises `RuntimeError`.
@@ -41,16 +56,20 @@ import httpx
 from fastapi import FastAPI
 
 from enacit4r_contrib import Pipeline, contribution_router
-from enacit4r_contrib.sinks import GitHubPRSink
+from enacit4r_contrib.sinks import PullRequestSink
 from enacit4r_contrib.testing import FakeRepo
 
 from myproject.contribution import ALLOW, validate
 
 PERSON = {"name": "Ada", "email": "ada@example.org", "institution": "EPFL"}
+DATA = {
+    ".contrib.toml": b'[[tables]]\npath = "data.csv"\nid_column = "a"\n',
+    "data.csv": b"a,b\n",
+}
 
 
 def make_client(repo: FakeRepo) -> httpx.AsyncClient:
-    pipeline = Pipeline(validate, GitHubPRSink(repo, base="main"))
+    pipeline = Pipeline(validate, PullRequestSink(repo, base="main"))
     app = FastAPI()
     app.include_router(contribution_router(pipeline, allow=ALLOW))
     transport = httpx.ASGITransport(app)
@@ -58,7 +77,7 @@ def make_client(repo: FakeRepo) -> httpx.AsyncClient:
 
 
 async def test_a_valid_contribution_opens_a_pull_request():
-    repo = FakeRepo()
+    repo = FakeRepo(files=dict(DATA))
     client = make_client(repo)
     files = [("files", ("data.csv", b"a,b\n1,2\n", "text/csv"))]
 
@@ -66,11 +85,11 @@ async def test_a_valid_contribution_opens_a_pull_request():
 
     assert r.status_code == 201
     assert repo.pulls[0]["title"] == "Data contribution: Ada (EPFL)"
-    assert f"submissions/{r.json()['id']}/data.csv" in repo.commits[0]["files"]
+    assert repo.commits[0]["files"]["data.csv"] == b"a,b\n1,2\n"
 
 
 async def test_a_failed_pull_request_deletes_the_branch():
-    repo = FakeRepo(fail_on="open_pull")
+    repo = FakeRepo(files=dict(DATA), fail_on="open_pull")
     client = make_client(repo)
     files = [("files", ("data.csv", b"a,b\n1,2\n", "text/csv"))]
 
@@ -84,6 +103,9 @@ Replace `myproject.contribution` with the module of your validator.
 The tests of the library in
 [tests/test_api.py](https://github.com/EPFL-ENAC/enacit4r-contrib/blob/main/tests/test_api.py)
 show more cases.
+
+To test your `prepare` alone, on a copy of the data repository, read
+[Prepare the files](prepare.md#test-a-prepare).
 
 ## Test the validator alone
 

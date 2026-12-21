@@ -16,6 +16,7 @@ from typing import IO
 
 from enacit4r_contrib.issues import Issue
 from enacit4r_contrib.pipeline import Bundle
+from enacit4r_contrib.repo import Source
 
 JUNK_NAMES = {".DS_Store", "Thumbs.db", "desktop.ini"}
 ARCHIVE_ERRORS = (
@@ -70,6 +71,12 @@ class FileBundle(Mapping[str, bytes]):
         self.files[path] = Path(f.name)
 
 
+def source(bundle: Bundle, path: str) -> Source:
+    """What to give to `Changes` for the file `path`: its local file for a
+    `FileBundle`, so the bytes stay on the disk, or its bytes for a dict."""
+    return bundle.path(path) if isinstance(bundle, FileBundle) else bundle[path]
+
+
 def read_upload(
     items: list[tuple[str, bytes | IO[bytes]]],
     *,
@@ -100,7 +107,7 @@ def read_upload(
     files: list[tuple[str, bytes | Path]] = []
     total = 0
     for source, name, stream in _entries(items):
-        path = _safe_path(name)
+        path = safe_path(name)
         segments = path.split("/")
         if "__MACOSX" in segments or _is_junk(segments[-1]):
             continue
@@ -202,7 +209,7 @@ def _tar_entries(data: IO[bytes]) -> Iterator[tuple[str, IO[bytes]]]:
                 yield info.name, member
 
 
-def _safe_path(name: str) -> str:
+def safe_path(name: str) -> str:
     path = name.removeprefix("./")
     if (
         path.startswith("/")

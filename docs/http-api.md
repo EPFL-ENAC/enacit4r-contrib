@@ -41,6 +41,54 @@ answers 422.
 The state route answers 200 with `{"id": ..., "state": ...}`, or 404.
 It returns no contributor data.
 
+## Who submits
+
+The library has no sign-in. Your project knows who sends the request,
+and gives it with the argument `identity`: a FastAPI dependency that
+returns a `Person`, or None for a visitor.
+
+```python
+from fastapi import Depends
+
+from enacit4r_contrib import Person, contribution_router
+
+
+async def identity(user=Depends(my_sign_in)) -> Person | None:
+    if user is None:
+        return None
+    return Person(user.id, user.name, user.verified_email, curator=user.is_curator)
+
+
+app.include_router(contribution_router(pipeline, allow=["*.csv"], identity=identity))
+```
+
+| Field          | Meaning                                                    |
+| -------------- | ---------------------------------------------------------- |
+| `id`           | The stable id of the account in your project, for example a random id. It is public, so it cannot be an address: a value with `@` or a space raises `ValueError` |
+| `name`         | The name                                                   |
+| `email`        | An address that your project verified                      |
+| `other_emails` | Other verified addresses, only to find the owner of an old contribution |
+| `contributor`  | The person can send a contribution. True by default        |
+| `curator`      | The person reviews. False by default                       |
+| `fields`       | Other verified values of the form, for example `{"institution": "EPFL"}` |
+
+With an `identity`:
+
+- A visitor gets 401 on `POST /contributions`, and a `Person` without
+  `contributor` gets 403. `POST /validate` stays open to each visitor.
+- The name, the address and the `fields` of the person replace the same
+  fields of the form or of the JSON field `contributor`. A blank value
+  keeps the value of the form.
+- The sink writes `Person.id` in the trailer `Submitter-id` of the
+  commit. It says who owns the contribution.
+- A person can have 5 open contributions. Change it with
+  `Pipeline(..., max_open_per_person=5)`. It does not count for a
+  curator.
+- A custom sink must accept `person` in `submit` and `person_id` in
+  `open_count`. Read [Sinks](sinks.md#write-a-different-sink).
+
+Without `identity`, each visitor can send a contribution, as in 0.9.0.
+
 ## Status codes
 
 The body of an answer has one of two shapes. A report is
@@ -55,14 +103,21 @@ The body of an answer has one of two shapes. A report is
 | `POST /contributions` | 201    | Report, with `id` and `url`  | The review request is open                 |
 | `POST /contributions` | 202    | `{"job": str, "state": "queued"}` | The job is accepted. Only with `background=True`. |
 | `POST /contributions` | 400    | `{"detail": str}`            | The upload is refused                      |
-| `POST /contributions` | 422    | Report                       | The data has one or more errors            |
+| `POST /contributions` | 401    | `{"detail": str}`            | No sign-in. Only with `identity`           |
+| `POST /contributions` | 403    | `{"detail": str}`            | The `Person` is not a `contributor`        |
+| `POST /contributions` | 422    | Report                       | The data has one or more errors, or the sink refused the files (`Refused`) |
 | `POST /contributions` | 422    | `{"detail": [error, ...]}`   | A contributor field is not valid           |
-| `POST /contributions` | 429    | `{"detail": str}`            | The rate limit, the review-queue limit, or `max_waiting` with `background=True` |
+| `POST /contributions` | 429    | `{"detail": str}`            | The rate limit, the review-queue limit, the limit for one person, or `max_waiting` with `background=True` |
 | `POST /contributions` | 502    | `{"detail": str}`            | The sink failed. Nothing is submitted.     |
 | `POST /contributions` | 503    | `{"detail": str}`            | The router has `enabled=False`             |
 
 In a 422 answer, `issues` tells you that the data has errors. A
 `detail` tells you that a contributor field has an error.
+
+The sink can refuse the files after the validator, for example an id
+that a contribution that waits for review already has, or a protected
+path. The answer is then 422 with the issues of the sink, and nothing
+is written. In 0.9.0, a duplicate id that only the sink saw gave 502.
 
 ## Submit in the background
 
@@ -117,7 +172,8 @@ does not count for the rate limit of the client.
 
 ## Limits
 
-The router protects the review queue with two limits. Both give 429.
+The router protects the review queue with these limits. Each one gives
+429.
 With `background=True`, the review-queue limit gives 429 in the result
 of the job, and `max_waiting` is a third limit.
 
@@ -125,6 +181,9 @@ of the job, and `max_waiting` is a third limit.
   Change it with `rate_limit=(attempts, seconds)`.
 - Review-queue limit: if 25 contributions wait for review, the router
   refuses new ones. Change it with `Pipeline(..., max_open=25)`.
+- Limit for one person: with an `identity`, a person who is not a
+  curator can have 5 open contributions. Change it with
+  `Pipeline(..., max_open_per_person=5)`.
 
 The router identifies a client by the last entry of the
 `X-Forwarded-For` header, else by the peer address. To change this,

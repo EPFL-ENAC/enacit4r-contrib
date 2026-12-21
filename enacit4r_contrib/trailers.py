@@ -3,9 +3,10 @@
 import re
 from collections.abc import Sequence
 
-from enacit4r_contrib.pipeline import Contributor
+from enacit4r_contrib.pipeline import Contributor, Person
 
 SUBMITTED_BY = "Submitted-by"
+SUBMITTER_ID = "Submitter-id"
 INSTITUTION = "Institution"
 ORCID = "ORCID"
 
@@ -40,12 +41,19 @@ def split_address(value: str) -> tuple[str, str]:
 
 
 def build_commit_message(
-    title: str, c: Contributor, *, extra: Sequence[tuple[str, str]] = ()
+    title: str,
+    c: Contributor,
+    *,
+    person: Person | None = None,
+    extra: Sequence[tuple[str, str]] = (),
 ) -> str:
+    """The title and the trailers of the first commit of a contribution. The
+    `Submitter-id` is the id of `person`: it says who owns the contribution."""
     return format_trailers(
         title,
         [
             (SUBMITTED_BY, address(c.name, c.email)),
+            (SUBMITTER_ID, person.id if person else ""),
             (INSTITUTION, c.institution),
             (ORCID, c.orcid or ""),
             *extra,
