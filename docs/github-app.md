@@ -1,7 +1,7 @@
 # GitHub App
 
-`GitHubPRSink` needs credentials to push a branch and open a pull
-request. This page tells you why to use a GitHub App, and how to
+`PullRequestSink` needs credentials to push a branch and open a pull
+request. On GitHub, `GitHubRepo` gives them. This page tells you why to use a GitHub App, and how to
 create one. At the end, you have the three settings that `GitHubRepo`
 needs.
 
@@ -36,7 +36,10 @@ owner.
     - Contents: Read and write.
     - Pull requests: Read and write.
     - Metadata: Read-only.
-7. Keep No access for each other permission.
+7. Keep No access for each other permission. Never give the permission
+   Workflows: a contribution could then change a workflow that reads
+   the secrets of the data repository. Read
+   [The paths that the sink never writes](sinks.md#the-paths-that-the-sink-never-writes).
 8. Under "Where can this GitHub App be installed?", select "Only on
    this account".
 9. Click Create GitHub App.
@@ -97,7 +100,11 @@ repo = GitHubRepo("EPFL-ENAC/my-dataset", github=gh)
 ## Make a commit without a branch
 
 `commit_tree` makes one commit on top of a commit that you name. It
-does not move a branch. It returns the sha of the new commit.
+does not move a branch. It returns the sha of the new commit. A content
+is `bytes`, the `Path` of a local file, or a `Blob` (a sha that the
+repository already has, so nothing is sent again). It reads a local file
+just before it sends it, and sends each tree request as soon as it is
+full. Thus the memory holds one file and one request.
 
 ```python
 sha = await repo.commit_tree(
@@ -130,9 +137,12 @@ the contributor in the trailers of the commit message:
 Data contribution from Ada Lovelace
 
 Submitted-by: Ada Lovelace <ada@example.org>
+Submitter-id: 4f1c2d9e-...
 Institution: EPFL
 ORCID: 0000-0002-1825-0097
 ```
+
+The `Submitter-id` is there only when the project has an `identity`.
 
 The git history keeps this record after the merge. The function
 `enacit4r_contrib.trailers.parse_trailers` reads these lines back.
@@ -143,6 +153,23 @@ If a workflow opens a pull request with the default `GITHUB_TOKEN`,
 GitHub does not start other workflows on it. A pull request that an
 App opens starts the workflows of the data repository. Thus your CI
 can check each contribution before the review.
+
+## Read the base branch
+
+The sink reads the base branch with no checkout:
+
+- `head(branch)` gives the sha of the last commit of a branch.
+- `tree(ref)` gives each file path at a branch or a commit, with its
+  blob sha, in one request. GitHub cuts this list over 100,000 files or
+  7 MB. Then `tree` raises `RuntimeError`.
+- `get_blob(sha)` gives the bytes of a blob.
+- `merge_base(base, head)` gives the last commit that the two have in
+  common.
+- `create_branch_commit(branch, base, files, message, deletions=(),
+  start=None)` makes the branch with one commit on top of `start`, or of
+  the head of `base`. If the branch exists, it raises `BranchExists`.
+- Each `PullInfo` has `fork`: the branch of the pull request is in
+  another repository.
 
 ## Edit an open contribution
 
@@ -158,7 +185,7 @@ try:
     sha = await repo.commit_on_branch(
         branch,
         head,
-        {"submissions/x/data.csv": data},
+        {"data/data.csv": data},
         message,
         known={f.path: f.sha for f in files if f.sha},
     )

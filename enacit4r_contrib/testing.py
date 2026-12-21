@@ -1,29 +1,39 @@
 """An in-memory `Repo` for your own tests.
 
-    repo = FakeRepo(files={"schema.json": b"{}"})
-    sink = GitHubPRSink(repo, base="main")
+    repo = FakeRepo(
+        files={
+            ".contrib.toml": b'[[tables]]\\npath = "data.csv"\\n',
+            "data.csv": b"id\\n1\\n",
+        }
+    )
+    sink = PullRequestSink(repo, base="main")
     ...
     assert repo.pulls[0]["title"] == "Data contribution: Ada (EPFL)"
 
-`files` is the default branch. Each method records what it did in `branches`,
+`files` is the default branch. Change it by hand to fake a merge: the head of
+the default branch then moves. Each method records what it did in `branches`,
 `commits`, `pulls`, `reviewers` or `deleted`. `comments` maps a pull request
-number to its comments. `heads` maps a branch to its last
-commit sha. `permissions` maps a GitHub
-login to its role on the repository (absent: "none"). Set `fail_on` to a method name
-to make that method raise RuntimeError.
+number to its comments. `heads` maps a branch to its last commit sha.
+`permissions` maps a login of the host to its role on the repository (absent:
+"none"). To fake a pull request from a fork, set `repo.pulls[0]["fork"] = True`.
+Set `fail_on` to a method name to make that method raise RuntimeError.
 """
 
 import secrets
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
+from pathlib import Path
 
 from enacit4r_contrib.repo import (
+    Blob,
+    BranchExists,
     BranchMoved,
     CommentInfo,
     CommitInfo,
     PullFile,
     PullInfo,
     PullRef,
+    Source,
     blob_sha,
 )
 
@@ -40,31 +50,113 @@ class FakeRepo:
     heads: dict[str, str] = field(default_factory=dict)
     comments: dict[int, list[CommentInfo]] = field(default_factory=dict)
     fail_on: str | None = None
+    _snapshots: dict[str, dict[str, bytes]] = field(default_factory=dict, repr=False)
+    _parents: dict[str, str] = field(default_factory=dict, repr=False)
 
     def _maybe_fail(self, method: str) -> None:
         if self.fail_on == method:
             raise RuntimeError(f"{method} failed (fail_on)")
 
+    def _tree(self, ref: str | None) -> dict[str, bytes]:
+        """The files at a branch or a commit. A name that no method made is the
+        default branch."""
+        if ref in self.branches:
+            return self.branches[ref]
+        return self._snapshots.get(ref, self.files)
+
+    def _record(self, branch: str, parent: str) -> str:
+        """Give a sha to the new content of `branch`."""
+        sha = secrets.token_hex(20)
+        self.heads[branch] = sha
+        self._snapshots[sha] = dict(self.branches[branch])
+        self._parents[sha] = parent
+        return sha
+
+    def _sha(self, ref: str) -> str:
+        if ref in self._snapshots and ref not in self.branches:
+            return ref
+        if ref in self.heads:
+            return self.heads[ref]
+        # A branch that the test filled: its sha comes from its content.
+        tree = self._tree(ref)
+        listing = "\0".join(f"{p}\0{blob_sha(tree[p])}" for p in sorted(tree))
+        sha = blob_sha(listing.encode())
+        self._snapshots.setdefault(sha, dict(tree))
+        return sha
+
+    def _bytes(self, content: Source) -> bytes:
+        if isinstance(content, Path):
+            return content.read_bytes()
+        if not isinstance(content, Blob):
+            return content
+        for tree in (self.files, *self.branches.values(), *self._snapshots.values()):
+            for data in tree.values():
+                if blob_sha(data) == content.sha:
+                    return data
+        raise FileNotFoundError(content.sha)
+
+    async def head(self, branch: str) -> str:
+        self._maybe_fail("head")
+        return self._sha(branch)
+
+    async def merge_base(self, base: str, head: str) -> str:
+        self._maybe_fail("merge_base")
+        ancestors = self._ancestors(self._sha(base))
+        commits = self._ancestors(self._sha(head))
+        # A branch that the test filled has no history: the first commit of
+        # `head` then counts as one of its old commits.
+        return next((c for c in commits if c in ancestors), commits[-1])
+
+    def _ancestors(self, sha: str) -> list[str]:
+        out = [sha]
+        while out[-1] in self._parents:
+            out.append(self._parents[out[-1]])
+        return out
+
+    async def tree(self, ref: str) -> dict[str, str]:
+        self._maybe_fail("tree")
+        return {p: blob_sha(data) for p, data in self._tree(ref).items()}
+
+    async def get_blob(self, sha: str) -> bytes:
+        self._maybe_fail("get_blob")
+        return self._bytes(Blob(sha))
+
     async def get_file(self, path: str, ref: str | None = None) -> bytes:
         self._maybe_fail("get_file")
-        tree = self.branches.get(ref, self.files) if ref else self.files
+        tree = self._tree(ref)
         if path not in tree:
             raise FileNotFoundError(path)
         return tree[path]
 
     async def create_branch_commit(
-        self, branch: str, base: str, files: dict[str, bytes], message: str
+        self,
+        branch: str,
+        base: str,
+        files: Mapping[str, Source],
+        message: str,
+        *,
+        deletions: Sequence[str] = (),
+        start: str | None = None,
     ) -> str:
         self._maybe_fail("create_branch_commit")
         if branch in self.branches:
-            raise RuntimeError(f"branch {branch} exists")
-        self.branches[branch] = {**self.branches.get(base, self.files), **files}
+            raise BranchExists(branch)
+        parent = self._sha(start or base)
+        written = {p: self._bytes(content) for p, content in files.items()}
+        tree = {**self._tree(start or base), **written}
+        for p in deletions:
+            del tree[p]
+        self.branches[branch] = tree
         self.commits.append(
-            {"branch": branch, "base": base, "message": message, "files": files}
+            {
+                "branch": branch,
+                "base": base,
+                "message": message,
+                "files": written,
+                "deletions": list(deletions),
+            }
         )
-        sha = secrets.token_hex(20)
-        self.heads[branch] = sha
-        return sha
+        return self._record(branch, parent)
 
     async def commit_on_branch(
         self,
@@ -102,9 +194,7 @@ class FakeRepo:
                 "author": author,
             }
         )
-        sha = secrets.token_hex(20)
-        self.heads[branch] = sha
-        return sha
+        return self._record(branch, head)
 
     async def update_pull_body(self, number: int, body: str) -> None:
         self._maybe_fail("update_pull_body")
@@ -148,6 +238,7 @@ class FakeRepo:
     async def delete_branch(self, branch: str) -> None:
         self._maybe_fail("delete_branch")
         self.branches.pop(branch, None)
+        self.heads.pop(branch, None)
         self.deleted.append(branch)
 
     async def permission(self, login: str) -> str:
@@ -155,11 +246,12 @@ class FakeRepo:
         return self.permissions.get(login, "none")
 
     def _pull_info(self, p: dict) -> PullInfo:
+        # A test can add a short pull by hand, with only its branch.
         return PullInfo(
-            number=p["number"],
-            url=p["url"],
-            title=p["title"],
-            body=p["body"],
+            number=p.get("number", 0),
+            url=p.get("url", ""),
+            title=p.get("title", ""),
+            body=p.get("body", ""),
             state="open" if p.get("open") else "closed",
             draft=False,
             author="",
@@ -167,9 +259,10 @@ class FakeRepo:
             head_ref=p["branch"],
             head_sha=self.heads.get(p["branch"], ""),
             head_repo="",
-            base_ref=p["base"],
+            base_ref=p.get("base", ""),
             created_at="",
             updated_at="",
+            fork=p.get("fork", False),
         )
 
     async def open_pulls(
@@ -179,7 +272,7 @@ class FakeRepo:
         pulls = [
             p
             for p in reversed(self.pulls)
-            if p.get("open") and (not base or p["base"] == base)
+            if p.get("open") and (not base or p.get("base") == base)
         ]
         return [self._pull_info(p) for p in pulls[:limit]]
 
@@ -205,7 +298,7 @@ class FakeRepo:
 
     async def list_dir(self, path: str, ref: str | None = None) -> list[str]:
         self._maybe_fail("list_dir")
-        tree = self.branches.get(ref, self.files) if ref else self.files
+        tree = self._tree(ref)
         prefix = path.strip("/") + "/" if path.strip("/") else ""
         return sorted(
             p[len(prefix) :]

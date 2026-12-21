@@ -2,19 +2,23 @@
 
 import base64
 import logging
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
+from pathlib import Path
 
 from githubkit import AppInstallationAuthStrategy, GitHub, TokenAuthStrategy
 from githubkit.exception import RequestFailed
 
 from enacit4r_contrib.repo import (
     ROLES,
+    Blob,
+    BranchExists,
     BranchMoved,
     CommentInfo,
     CommitInfo,
     PullFile,
     PullInfo,
     PullRef,
+    Source,
     blob_sha,
 )
 
@@ -34,6 +38,8 @@ MAX_COMMENT_PAGES = 10
 
 def _pull_info(p) -> PullInfo:
     user, head_repo = p.user, p.head.repo
+    # A fork that its owner deleted has no repository anymore.
+    fork = head_repo is None or head_repo.full_name != p.base.repo.full_name
     return PullInfo(
         number=p.number,
         url=p.html_url,
@@ -49,6 +55,7 @@ def _pull_info(p) -> PullInfo:
         base_ref=p.base.ref,
         created_at=str(p.created_at),
         updated_at=str(p.updated_at),
+        fork=fork,
     )
 
 
@@ -105,33 +112,73 @@ class GitHubRepo:
         if data.get("content"):
             return base64.b64decode(data["content"])
         # Files over 1 MB come without inline content.
-        blob = await self._gh.rest.git.async_get_blob(
-            self.owner, self.name, data["sha"]
-        )
+        return await self.get_blob(data["sha"])
+
+    async def get_blob(self, sha: str) -> bytes:
+        blob = await self._gh.rest.git.async_get_blob(self.owner, self.name, sha)
         return base64.b64decode(blob.json()["content"])
+
+    async def head(self, branch: str) -> str:
+        ref = await self._gh.rest.git.async_get_ref(
+            self.owner, self.name, f"heads/{branch}"
+        )
+        return ref.json()["object"]["sha"]
+
+    async def merge_base(self, base: str, head: str) -> str:
+        # One commit per page: only the merge base is of interest here.
+        resp = await self._gh.rest.repos.async_compare_commits(
+            self.owner, self.name, f"{base}...{head}", per_page=1
+        )
+        return resp.json()["merge_base_commit"]["sha"]
+
+    async def tree(self, ref: str) -> dict[str, str]:
+        resp = await self._gh.rest.git.async_get_tree(
+            self.owner, self.name, ref, recursive="1"
+        )
+        data = resp.json()
+        if data["truncated"]:
+            raise RuntimeError(
+                f"{self.owner}/{self.name} has too many files: "
+                f"GitHub cut the list at {ref}"
+            )
+        return {e["path"]: e["sha"] for e in data["tree"] if e["type"] == "blob"}
 
     async def create_branch_commit(
         self,
         branch: str,
         base: str,
-        files: dict[str, bytes],
+        files: Mapping[str, Source],
         message: str,
+        *,
+        deletions: Sequence[str] = (),
+        start: str | None = None,
     ) -> str:
-        git = self._gh.rest.git
-        ref = await git.async_get_ref(self.owner, self.name, f"heads/{base}")
-        sha = await self.commit_tree(ref.json()["object"]["sha"], files, message)
-        await git.async_create_ref(
-            self.owner, self.name, ref=f"refs/heads/{branch}", sha=sha
-        )
+        parent = start or await self.head(base)
+        sha = await self.commit_tree(parent, files, message, deletions=deletions)
+        try:
+            await self._gh.rest.git.async_create_ref(
+                self.owner, self.name, ref=f"refs/heads/{branch}", sha=sha
+            )
+        except RequestFailed as e:
+            if e.response.status_code != 422:
+                raise
+            # 422 is also the answer to a bad name, so look for the branch.
+            try:
+                found = await self.head(branch)
+            except RequestFailed:
+                raise e from None
+            # With our commit, it is ours: githubkit sent the request twice.
+            if found != sha:
+                raise BranchExists(branch) from e
         return sha
 
     async def commit_tree(
         self,
         parent: str,
-        files: dict[str, bytes],
+        files: Mapping[str, Source],
         message: str,
         *,
-        deletions: list[str] = (),
+        deletions: Sequence[str] = (),
         author: tuple[str, str] | None = None,
         known: dict[str, str] | None = None,
     ) -> str:
@@ -139,55 +186,69 @@ class GitHubRepo:
 
         Move no ref. Skip each file whose blob sha equals `known[path]`.
         Return `parent` when there is nothing to write."""
-        git = self._gh.rest.git
         known = known or {}
-        paths = [p for p, data in files.items() if known.get(p) != blob_sha(data)]
         # A text file travels inside the tree request. Only a binary file needs a
         # request of its own, one at a time. Requests stay under MAX_TREE_BYTES:
-        # each next tree builds on the one before.
-        batches: list[list[dict]] = [[]]
+        # each next tree builds on the one before. A request leaves as soon as it
+        # is full, so the memory holds one request and one file.
+        tree = parent
+        entries: list[dict] = []
         size = 0
-        for p in paths:
-            entry = {"path": p, "mode": "100644", "type": "blob"}
-            try:
-                entry["content"] = files[p].decode()
-                cost = len(files[p])
-            except UnicodeDecodeError:
-                blob = await git.async_create_blob(
-                    self.owner,
-                    self.name,
-                    content=base64.b64encode(files[p]).decode(),
-                    encoding="base64",
-                )
-                entry["sha"] = blob.parsed_data.sha
-                cost = 0
-            if batches[-1] and size + cost > MAX_TREE_BYTES:
-                batches.append([])
-                size = 0
-            batches[-1].append(entry)
+        for path, content in files.items():
+            entry, cost = await self._entry(path, content, known.get(path))
+            if entry is None:
+                continue
+            if entries and size + cost > MAX_TREE_BYTES:
+                tree = await self._create_tree(tree, entries)
+                entries, size = [], 0
+            entries.append(entry)
             size += cost
-        batches[-1] += [
+        entries += [
             {"path": p, "mode": "100644", "type": "blob", "sha": None}
             for p in deletions
         ]
-        if not batches[-1]:
+        if entries:
+            tree = await self._create_tree(tree, entries)
+        if tree == parent:
             return parent
-        base = parent
-        for entries in batches:
-            tree = await git.async_create_tree(
-                self.owner, self.name, base_tree=base, tree=entries
-            )
-            base = tree.parsed_data.sha
         extra = {"author": {"name": author[0], "email": author[1]}} if author else {}
-        commit = await git.async_create_commit(
+        commit = await self._gh.rest.git.async_create_commit(
             self.owner,
             self.name,
             message=message,
-            tree=tree.parsed_data.sha,
+            tree=tree,
             parents=[parent],
             **extra,
         )
         return commit.parsed_data.sha
+
+    async def _entry(
+        self, path: str, content: Source, known: str | None
+    ) -> tuple[dict | None, int]:
+        """The tree entry of one file and its size in the tree request, or None
+        when git has this content at this path."""
+        entry = {"path": path, "mode": "100644", "type": "blob"}
+        if isinstance(content, Blob):
+            return (None if content.sha == known else {**entry, "sha": content.sha}), 0
+        data = content.read_bytes() if isinstance(content, Path) else content
+        if known is not None and known == blob_sha(data):
+            return None, 0
+        try:
+            return {**entry, "content": data.decode()}, len(data)
+        except UnicodeDecodeError:
+            blob = await self._gh.rest.git.async_create_blob(
+                self.owner,
+                self.name,
+                content=base64.b64encode(data).decode(),
+                encoding="base64",
+            )
+            return {**entry, "sha": blob.parsed_data.sha}, 0
+
+    async def _create_tree(self, base: str, entries: list[dict]) -> str:
+        tree = await self._gh.rest.git.async_create_tree(
+            self.owner, self.name, base_tree=base, tree=entries
+        )
+        return tree.parsed_data.sha
 
     async def commit_on_branch(
         self,

@@ -22,7 +22,7 @@ from fastapi.responses import JSONResponse
 from pydantic import BaseModel
 
 from enacit4r_contrib.issues import Issue, Report
-from enacit4r_contrib.pipeline import Bundle, Contributor, Receipt
+from enacit4r_contrib.pipeline import Bundle, Contributor, Person, Receipt
 from enacit4r_contrib.sinks import slug
 
 log = logging.getLogger(__name__)
@@ -186,8 +186,14 @@ class DraftSink:
         return f"{self.today():%Y-%m-%d}-{name}-{secrets.token_hex(3)}"
 
     async def submit(
-        self, bundle: Bundle, contributor: Contributor, report: Report
+        self,
+        bundle: Bundle,
+        contributor: Contributor,
+        report: Report,
+        *,
+        person: Person | None = None,
     ) -> Receipt:
+        """`person` is not saved: a draft has no owner."""
         id_ = self.make_id(contributor)
         draft = Draft(id_, State.SUBMITTED, contributor, report, list(bundle))
         await self.store.save(draft, bundle)
@@ -206,7 +212,11 @@ class DraftSink:
         except KeyError:
             return None
 
-    async def open_count(self) -> int:
+    async def open_count(self, person_id: str | None = None) -> int:
+        """0 for one person, because a draft does not know its owner. So the cap
+        per account does not hold for the drafts."""
+        if person_id is not None:
+            return 0
         return sum(
             d.state in (State.SUBMITTED, State.ACCEPTED)
             for d in await self.store.list()

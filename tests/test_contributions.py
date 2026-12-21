@@ -1,9 +1,11 @@
 from enacit4r_contrib import open_contributions
 from enacit4r_contrib.issues import Report
-from enacit4r_contrib.pipeline import Contributor
+from enacit4r_contrib.pipeline import Contributor, Person
 from enacit4r_contrib.repo import CommentInfo
-from enacit4r_contrib.sinks import GitHubPRSink
+from enacit4r_contrib.sinks import PullRequestSink
 from enacit4r_contrib.testing import FakeRepo
+
+FILES = {".contrib.toml": b'[[tables]]\npath = "a.csv"\n', "a.csv": b"id\n"}
 
 ADA = Contributor(name="Ada", email="ada@example.org", institution="EPFL")
 BOB = Contributor(
@@ -12,10 +14,10 @@ BOB = Contributor(
 
 
 async def test_open_contributions_reads_the_submitter_from_the_trailers():
-    repo = FakeRepo(files={"s.json": b"{}"})
-    sink = GitHubPRSink(repo, base="main")
-    await sink.submit({"a.csv": b"1"}, ADA, Report([]))
-    await sink.submit({"b.csv": b"2"}, BOB, Report([]))
+    repo = FakeRepo(files=dict(FILES))
+    sink = PullRequestSink(repo, base="main")
+    await sink.submit({"a.csv": b"id\n1\n"}, ADA, Report([]))
+    await sink.submit({"a.csv": b"id\n2\n"}, BOB, Report([]), person=Person("b-1"))
     await repo.create_branch_commit("fix/x", "main", {"x": b"x"}, "fix")
     await repo.open_pull("fix/x", "main", "Fix", "")
 
@@ -26,10 +28,31 @@ async def test_open_contributions_reads_the_submitter_from_the_trailers():
     assert bob.trailers["ORCID"] == ["0000-0002-1825-0097"]
     assert (ada.submitter_name, ada.submitter_email) == ("Ada", "ada@example.org")
     assert ada.trailers["Institution"] == ["EPFL"]
+    assert (bob.submitter_id, ada.submitter_id) == ("b-1", "")
 
     everything = await open_contributions(repo, branch_prefix="")
     assert [c.pull.number for c in everything] == [3, 2, 1]
     assert everything[0].trailers == {} and everything[0].submitter_name == ""
+
+
+async def test_a_pull_request_from_a_fork_is_not_a_contribution():
+    repo = FakeRepo(files=dict(FILES))
+    await PullRequestSink(repo, base="main").submit(
+        {"a.csv": b"id\n1\n"}, ADA, Report([])
+    )
+    repo.pulls[0]["fork"] = True
+    assert await open_contributions(repo) == []
+
+
+async def test_a_later_commit_does_not_take_the_contribution():
+    repo = FakeRepo(files=dict(FILES))
+    sink = PullRequestSink(repo, base="main")
+    await sink.submit({"a.csv": b"id\n1\n"}, ADA, Report([]), person=Person("a-1"))
+    branch = repo.pulls[0]["branch"]
+    message = "Edit\n\nSubmitted-by: Eve <eve@x.org>\nSubmitter-id: eve-1"
+    await repo.commit_on_branch(branch, repo.heads[branch], {"x": b"x"}, message)
+    (got,) = await open_contributions(repo)
+    assert (got.submitter_name, got.submitter_id) == ("Ada", "a-1")
 
 
 async def test_fake_repo_reads():

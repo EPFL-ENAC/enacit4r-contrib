@@ -129,12 +129,12 @@ the decision stays saved and the library logs the error.
 
 To take published data back, the admin moves the draft to `withdrawn`,
 with a comment. `Review` calls `on_withdraw(draft)` first. If it fails,
-the draft stays `published`. Read [Withdraw data](withdraw.md).
+the draft stays `published`.
 
 ## Fit your project
 
 - Contributor model: give the same model to the store and to the
-  router. The router reads the fields of the model. `GitHubPRSink`
+  router. The router reads the fields of the model. `PullRequestSink`
   needs the fields of `Contributor`.
 - JSON contributor: a form field `contributor` can hold a JSON object.
   Then the router ignores the other contributor fields.

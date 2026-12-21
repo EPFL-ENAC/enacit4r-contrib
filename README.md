@@ -25,7 +25,7 @@ enacit4r-contrib = { git = "https://github.com/EPFL-ENAC/enacit4r-contrib", tag 
 ```python
 from enacit4r_contrib import Bundle, Issue, Pipeline, contribution_router
 from enacit4r_contrib.github import GitHubRepo
-from enacit4r_contrib.sinks import GitHubPRSink
+from enacit4r_contrib.sinks import PullRequestSink
 
 
 async def validate(bundle: Bundle) -> list[Issue]:
@@ -37,7 +37,7 @@ async def validate(bundle: Bundle) -> list[Issue]:
 repo = GitHubRepo(
     "EPFL-ENAC/my-dataset", app_id=..., private_key=..., installation_id=...
 )
-sink = GitHubPRSink(repo, base="main", reviewers=["curator-login"])
+sink = PullRequestSink(repo, base="main", reviewers=["curator-login"])
 app.include_router(contribution_router(Pipeline(validate, sink), allow=["*.csv"]))
 ```
 
@@ -47,11 +47,14 @@ and `GET /contributions/jobs/{job}` gives the result. The site
 tells you how to write a validator, create the GitHub App, call the
 endpoints from the browser, and test your integration.
 
-After a merge, the `ingest` GitHub action folds the submission into your data. See [Ingest](https://epfl-enac.github.io/enacit4r-contrib/ingest/).
+The pull request holds the final files: the new rows at the end of the
+main tables, and each other file at its real path. The list of the
+tables is in a file `.contrib.toml` in the data repository. See
+[Merge rows into a table](https://epfl-enac.github.io/enacit4r-contrib/tables/).
+When your project gives the ids or renames the files, or to open a
+withdrawal, see [Prepare the files](https://epfl-enac.github.io/enacit4r-contrib/prepare/).
 
-To take accepted data out of the dataset, the `withdraw` GitHub action does the git steps. See [Withdraw data](https://epfl-enac.github.io/enacit4r-contrib/withdraw/).
-
-To merge the rows of a contribution into your main CSV inside the pull request, see [Merge rows into a table](https://epfl-enac.github.io/enacit4r-contrib/tables/). To build a curation page from the open pull requests, see [Read open contributions](https://epfl-enac.github.io/enacit4r-contrib/curation/).
+To build a curation page from the open pull requests, see [Read open contributions](https://epfl-enac.github.io/enacit4r-contrib/curation/).
 
 To keep contributions as drafts for an admin page instead of pull requests, see [Drafts in storage](https://epfl-enac.github.io/enacit4r-contrib/drafts/).
 

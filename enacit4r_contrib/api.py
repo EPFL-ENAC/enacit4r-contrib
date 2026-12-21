@@ -20,7 +20,7 @@ import tempfile
 import time
 from collections import defaultdict, deque
 from collections.abc import Awaitable, Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 from fastapi import APIRouter, Depends, Request
 from fastapi.responses import JSONResponse
@@ -35,7 +35,13 @@ from enacit4r_contrib.bundle import (
     read_upload,
 )
 from enacit4r_contrib.issues import Report
-from enacit4r_contrib.pipeline import Contributor, Pipeline, QueueFull
+from enacit4r_contrib.pipeline import (
+    Contributor,
+    Person,
+    Pipeline,
+    QueueFull,
+    Refused,
+)
 
 log = logging.getLogger(__name__)
 
@@ -82,7 +88,7 @@ def contribution_router(
     public_state: Callable[[str], Awaitable[str | None]] | None = None,
     ignore_case: bool = False,
     unexpected: str = "Unexpected file: not part of the template",
-    identity: Callable | None = None,
+    identity: Callable[..., Awaitable[Person | None] | Person | None] | None = None,
     tmpdir: str | None = None,
     background: bool = False,
     max_waiting: int = 5,
@@ -96,9 +102,10 @@ def contribution_router(
     one JSON form field `contributor`. A sink can need the `Contributor` fields.
     public_state: adds GET /contributions/{id}/state, which returns only the state.
     ignore_case: `allow` and `skip` globs match in any case.
-    identity: a FastAPI dependency that returns the verified fields of a
-    signed-in contributor (for example "name" and "email"), or None. Its
-    values replace the same fields of the form.
+    identity: a FastAPI dependency that returns the `Person` who is signed in, or
+    None. The name, the email and the `fields` of the person replace the same
+    fields of the form. POST /contributions then answers 401 to a visitor, and
+    403 to a person who is not a `contributor`.
     tmpdir: where each request writes its files, then removes them. The default
     is the TMPDIR of the system, where Starlette also spools the upload.
     background=True: POST /contributions answers 202 with a job id when the
@@ -155,7 +162,7 @@ def contribution_router(
             dir=dir,
         )
 
-    def read_contributor(form, verified: dict | None) -> BaseModel:
+    def read_contributor(form, person: Person | None) -> BaseModel:
         """Raise ValidationError or ValueError when the fields are not valid."""
         if isinstance(raw := form.get("contributor"), str):
             values = json.loads(raw)
@@ -167,13 +174,12 @@ def contribution_router(
                 for k in contributor.model_fields
                 if isinstance(v := form.get(k), str)
             }
-        # A blank verified value (a GitHub account with no name) keeps the form value.
-        verified = {
-            k: v
-            for k, v in (verified or {}).items()
-            if v is not None and str(v).strip()
-        }
-        values = {**values, **verified}
+        if person is not None:
+            verified = {**person.fields, "name": person.name, "email": person.email}
+            # A blank verified value (an account with no name) keeps the form value.
+            values |= {
+                k: v for k, v in verified.items() if v is not None and str(v).strip()
+            }
         # A blank optional input arrives as "": treat it as absent.
         return contributor(
             **{
@@ -210,10 +216,15 @@ def contribution_router(
 
     @router.post("/contributions", status_code=201)
     async def contribute(
-        request: Request, verified: dict | None = Depends(identity or _no_identity)
+        request: Request, person: Person | None = Depends(identity or _no_identity)
     ):
         if not enabled:
             return _detail(503, "Contributions are not open yet")
+        if identity is not None:
+            if person is None:
+                return _detail(401, "Sign in to send a contribution")
+            if not person.contributor:
+                return _detail(403, "Your account can't send a contribution")
         key = client_key(request)
         now = time.monotonic()
         seen = attempts[key]
@@ -223,7 +234,7 @@ def contribution_router(
             return _detail(429, "Too many contributions from you. Try again later.")
         tmp = tempfile.TemporaryDirectory(dir=tmpdir, prefix="contrib-")
         try:
-            ready = await intake(request, verified, seen, now, tmp.name)
+            ready = await intake(request, person, seen, now, tmp.name)
             if isinstance(ready, JSONResponse):
                 return ready
             if not background:
@@ -236,11 +247,12 @@ def contribution_router(
             if tmp is not None:
                 tmp.cleanup()
 
-    async def intake(request: Request, verified, seen, now, dir: str):
-        """The answer of a refused upload, else (bundle, person, issues)."""
+    async def intake(request: Request, person, seen, now, dir: str):
+        """The answer of a refused upload, else (bundle, values, issues, person).
+        `values` is the contributor model."""
         async with request.form(max_files=max_files) as form:
             try:
-                person = read_contributor(form, verified)
+                values = read_contributor(form, person)
             except ValidationError as e:
                 return _detail(422, json.loads(e.json(include_url=False)))
             except ValueError as e:  # json.JSONDecodeError is a ValueError
@@ -264,15 +276,20 @@ def contribution_router(
                     429, "Too many submissions wait on the server. Try again later."
                 )
         seen.append(now)
-        return bundle, person, issues
+        return bundle, values, issues, person
 
-    async def outcome(bundle, person, issues) -> tuple[int, dict]:
+    async def outcome(bundle, values, issues, person) -> tuple[int, dict]:
         """Submit, and give the status code and the JSON body of the answer."""
         try:
-            report, receipt = await pipeline.submit(bundle, person, issues)
-        except QueueFull:
-            detail = "Too many contributions wait for review. Try again later."
-            return 429, {"detail": detail}
+            report, receipt = await pipeline.submit(
+                bundle, values, issues, person=person
+            )
+        except QueueFull as e:
+            return 429, {"detail": str(e)}
+        except Refused as e:
+            # An issue of a refusal is always an error, or `valid` would be true.
+            refused = [replace(i, severity="error") for i in e.issues]
+            return 422, Report([*issues, *refused]).to_dict()
         except Exception:
             log.exception("contribution submit failed")
             detail = "Could not open the review request. Nothing was submitted."
@@ -281,7 +298,7 @@ def contribution_router(
             return 422, report.to_dict()
         return 201, {**report.to_dict(), "id": receipt.id, "url": receipt.url}
 
-    def start_job(tmp, bundle, person, issues) -> str:
+    def start_job(tmp, *ready) -> str:
         # The result holds the review URL, so the id must not be guessable.
         id = secrets.token_urlsafe(16)
         job = jobs[id] = _Job()
@@ -293,17 +310,17 @@ def contribution_router(
             if job.state != "done":  # cancelled: no result to read
                 jobs.pop(id, None)
 
-        task = asyncio.create_task(run(job, tmp, bundle, person, issues))
+        task = asyncio.create_task(run(job, tmp, *ready))
         tasks.add(task)
         task.add_done_callback(ended)
         return id
 
-    async def run(job: _Job, tmp, bundle, person, issues) -> None:
+    async def run(job: _Job, tmp, *ready) -> None:
         """The job: wait for the slot, submit, keep the answer, remove the folder."""
         try:
             async with slot:
                 job.state = "running"
-                job.status, job.result = await outcome(bundle, person, issues)
+                job.status, job.result = await outcome(*ready)
             job.ended = clock()
             job.state = "done"
         finally:

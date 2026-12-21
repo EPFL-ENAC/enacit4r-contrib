@@ -2,7 +2,8 @@
 
 A child process posts a 200 MB zip of 20 photos (random bytes, so the zip does
 not compress them) through the router, a validator that reads each file, and
-a sink that uploads the photos to a fake LFS server and commits the rest.
+the sink with the default `prepare`. It merges the table, uploads the photos to a
+fake LFS server and commits the rest.
 """
 
 import os
@@ -24,7 +25,7 @@ CHILD = textwrap.dedent(
     from fastapi import FastAPI
     from enacit4r_contrib import Pipeline, contribution_router
     from enacit4r_contrib.lfs import LfsStore
-    from enacit4r_contrib.sinks import GitHubPRSink
+    from enacit4r_contrib.sinks import PullRequestSink
     from enacit4r_contrib.testing import FakeRepo
 
     def peak():
@@ -60,11 +61,12 @@ CHILD = textwrap.dedent(
         return "git", "token"
 
     async def main(upload):
-        repo = FakeRepo()
+        repo = FakeRepo(files={".contrib.toml": b'[[tables]]\\npath = "data.csv"',
+                               "data.csv": b"id\\n"})
         lfs = LfsStore("https://lfs.t/api", credentials, ["*.jpg"],
                        client=httpx2.AsyncClient(transport=Streaming()))
         app = FastAPI()
-        sink = GitHubPRSink(repo, base="main", lfs=lfs)
+        sink = PullRequestSink(repo, base="main", lfs=lfs)
         app.include_router(contribution_router(Pipeline(validate, sink),
                                                allow=["*.jpg", "*.csv"],
                                                max_file_bytes=2**30,
@@ -80,6 +82,7 @@ CHILD = textwrap.dedent(
                                  timeout=None)
         assert r.status_code == 201, r.text
         assert len(repo.commits[0]["files"]) == %d
+        assert repo.commits[0]["files"]["data.csv"] == b"id\\n1\\n"
         print(before, peak())
 
     asyncio.run(main(sys.argv[1]))

@@ -13,7 +13,7 @@ from githubkit import (
 from githubkit.exception import RequestFailed
 
 from enacit4r_contrib.github import GitHubRepo, blob_sha
-from enacit4r_contrib.repo import BranchMoved, PullFile, PullRef
+from enacit4r_contrib.repo import Blob, BranchExists, BranchMoved, PullFile, PullRef
 
 
 def ok(data):
@@ -404,7 +404,7 @@ def gh_pull(n, user=True, head_repo=True):
             sha=f"h{n}",
             repo=ns(full_name="o/r") if head_repo else None,
         ),
-        base=ns(ref="main"),
+        base=ns(ref="main", repo=ns(full_name="o/r")),
         created_at="2026-01-01",
         updated_at="2026-01-02",
     )
@@ -458,6 +458,8 @@ async def test_open_pulls_maps_fields_and_passes_base_only_when_given(repo):
     assert second.body == "" and second.draft is False
     assert second.head_ref == "contrib/2" and second.base_ref == "main"
     assert second.created_at == "2026-01-01"
+    # The first one has no head repository: its fork was deleted.
+    assert (first.fork, second.fork) == (True, False)
     await repo.open_pulls("dev")
     assert pulls.calls[-1]["base"] == "dev"
 
@@ -539,3 +541,139 @@ async def test_commit_tree_splits_large_text_into_chained_trees(repo, monkeypatc
     assert len(git.trees) == 150
     assert [t["base_tree"] for t in git.trees[:3]] == ["p", "new-tree", "new-tree"]
     assert sorted(e["path"] for t in git.trees for e in t["tree"]) == sorted(files)
+
+
+# The reads of the base branch, and what a contribution writes on it.
+
+
+async def test_a_pull_from_another_repository_is_a_fork(repo):
+    class Pulls(FakeReadPulls):
+        async def async_get(self, owner, repo, number):
+            pull = gh_pull(number)
+            pull.head.repo.full_name = "stranger/r"
+            return ok(pull)
+
+    repo._gh.rest.pulls = Pulls(0)
+    assert (await repo.get_pull(4)).fork is True
+
+
+async def test_head_and_merge_base(repo):
+    compared = []
+
+    async def compare(owner, name, basehead, **kwargs):
+        compared.append((basehead, kwargs))
+        return ok({"merge_base_commit": {"sha": "old"}})
+
+    repo._gh.rest.repos.async_compare_commits = compare
+    assert await repo.head("main") == "base-sha"
+    assert await repo.merge_base("b", "h") == "old"
+    assert compared == [("b...h", {"per_page": 1})]
+
+
+async def test_tree_gives_the_files_and_raises_when_github_cuts_the_list(repo):
+    answer = {
+        "truncated": False,
+        "tree": [
+            {"path": "data", "type": "tree", "sha": "t"},
+            {"path": "data/a.csv", "type": "blob", "sha": "a"},
+            {"path": "vendor", "type": "commit", "sha": "c"},
+        ],
+    }
+
+    async def get_tree(owner, name, sha, *, recursive):
+        assert (sha, recursive) == ("s1", "1")
+        return ok(answer)
+
+    repo._gh.rest.git.async_get_tree = get_tree
+    assert await repo.tree("s1") == {"data/a.csv": "a"}
+    answer["truncated"] = True
+    with pytest.raises(RuntimeError, match="too many files"):
+        await repo.tree("s1")
+
+
+async def test_get_blob(repo):
+    repo._gh.rest.git.stored_blobs["s"] = base64.b64encode(b"\x00\xff").decode()
+    assert await repo.get_blob("s") == b"\x00\xff"
+
+
+async def test_create_branch_commit_on_a_commit_with_deletions(repo):
+    await repo.create_branch_commit(
+        "withdraw/1", "main", {"a.csv": b"1"}, "m", deletions=["b.jpg"], start="old"
+    )
+    git = repo._gh.rest.git
+    assert git.calls == []  # the head of the base is not read
+    assert git.commit["parents"] == ["old"]
+    assert git.tree["base_tree"] == "old"
+    assert [(e["path"], e.get("sha", "text")) for e in git.tree["tree"]] == [
+        ("a.csv", "text"),
+        ("b.jpg", None),
+    ]
+
+
+@pytest.mark.parametrize(
+    "found,error",
+    [("other", BranchExists), (None, RequestFailed), ("new-commit", None)],
+    ids=["it exists", "another 422", "our own request, sent twice"],
+)
+async def test_a_422_on_the_new_branch(repo, found, error):
+    git = repo._gh.rest.git
+
+    async def create_ref(owner, name, *, ref, sha):
+        raise failed(422)
+
+    async def get_ref(owner, name, ref):
+        if found is None:
+            raise failed(404)
+        return ok({"object": {"sha": found}})
+
+    git.async_create_ref, git.async_get_ref = create_ref, get_ref
+    create = repo.create_branch_commit("b", "main", {"a": b"1"}, "m", start="p")
+    if error is None:
+        assert await create == "new-commit"
+        return
+    with pytest.raises(error) as e:
+        await create
+    if error is RequestFailed:
+        assert e.value.response.status_code == 422
+
+
+async def test_a_path_is_read_just_before_it_is_sent(repo, tmp_path, monkeypatch):
+    """One file at a time, and a full tree request leaves at once: the memory
+    does not grow with the upload."""
+    monkeypatch.setattr("enacit4r_contrib.github.MAX_TREE_BYTES", 250)
+    events = []
+
+    class File(type(tmp_path)):
+        def read_bytes(self):
+            events.append(f"read {self.name}")
+            return super().read_bytes()
+
+    git = repo._gh.rest.git
+    for name in ("async_create_blob", "async_create_tree"):
+        method = getattr(git, name)
+
+        def record(*args, name=name, method=method, **kwargs):
+            events.append(name.removeprefix("async_create_"))
+            return method(*args, **kwargs)
+
+        setattr(git, name, record)
+    for name, data in [("1.jpg", b"\xff"), ("2.jpg", b"\xfe")]:
+        (tmp_path / name).write_bytes(data)
+    for name in ("3.csv", "4.csv", "5.csv"):
+        (tmp_path / name).write_bytes(b"x" * 100)
+    names = ("1.jpg", "2.jpg", "3.csv", "4.csv", "5.csv")
+    await repo.commit_tree("p", {n: File(tmp_path / n) for n in names}, "m")
+    assert events == [
+        *("read 1.jpg", "blob", "read 2.jpg", "blob"),
+        *("read 3.csv", "read 4.csv", "read 5.csv", "tree", "tree"),
+    ]
+
+
+async def test_a_blob_is_not_sent_again(repo):
+    files = {"new-name.jpg": Blob("s1"), "same.jpg": Blob("s2")}
+    await repo.commit_tree("p", files, "m", known={"same.jpg": "s2"})
+    git = repo._gh.rest.git
+    assert git.blobs == {}
+    assert git.tree["tree"] == [
+        {"path": "new-name.jpg", "mode": "100644", "type": "blob", "sha": "s1"}
+    ]
