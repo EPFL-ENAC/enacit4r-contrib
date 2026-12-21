@@ -1,6 +1,6 @@
 ---
 status: research
-last_updated: 2026-12-16
+last_updated: 2026-12-21
 summary: What versions 0.10.0 and 1.0.0 of the library do, their public API, and which branch builds what.
 ---
 
@@ -983,8 +983,8 @@ contribution that is up to date costs nothing. With 25 open contributions:
   hand does the rest.
 - Put a `concurrency` group with `cancel-in-progress: true` on the CI of the
   pull requests. Then a new refresh stops the old run.
-- If the rules of the repository dismiss old approvals, a refresh can remove
-  an approval. Approve and merge in the same visit.
+- A refresh keeps the approvals, also when a ruleset dismisses the old
+  approvals at each push (tested on 2026-12-21).
 
 ### What is tested, and what to test before step (c)
 
@@ -996,23 +996,39 @@ Tested:
 - On 2026-12-16, with a small script on the real Database CSV and a local
   git: the merge by id with four header rows, a withdrawal next to new rows,
   a conflict on a same id and on a same row, and the merge commit.
+- On 2026-12-21, by Pierre, on the public repository
+  [pierreleripoll/contrib-refresh-test](https://github.com/pierreleripoll/contrib-refresh-test):
+  the five tests below. The test App has only Contents and Pull requests in
+  write, and Metadata in read. Its script makes the same calls as the
+  library: a tree, a commit, then the branch moves with no force.
 
-To test before [step (c)](#work-split) starts, in this order. guilbep can do
-it, because he has a test repository. The GitHub App must be installed on it.
+The tests before [step (c)](#work-split) all pass:
 
-1. A push with the token of the GitHub App. Add a commit on the branch of an
-   open pull request, and look if the CI runs with no click. The choice of an
-   action rests on this. The docs of GitHub say that it works. In the data
-   repository of eesd, the CI runs on the pull requests that the App opens,
-   but nobody looked at a second commit. If it fails, stop and write it here.
-   The refresh on demand uses the same token, so it has the same problem.
-2. A refresh when the base branch has a changed workflow file. GitHub can ask
-   the App for the permission "Workflows". If it does, don't give it. Write
-   it here, because it changes the design.
-3. A push during the `sleep` cancels the run, and a run by hand with a number
-   does not.
-4. The approvals after a refresh.
-5. The limits of GitHub with 25 open contributions.
+1. A push with the token of the GitHub App. The App added a commit on the
+   branch of its pull request, and the CI (`pull_request`) ran with no click.
+   The merge commit of a refresh also started the CI with no click.
+2. A refresh when the base branch has a changed workflow file. A person
+   changed `.github/workflows/ci.yml` on `main`. Then the App made the merge
+   commit (two parents, `Refreshed-from`) and moved the branch. GitHub
+   accepted it, and did not ask for the permission "Workflows". The branch
+   now had the new workflow file, and the CI ran with it.
+3. The delay, with a wait of 2 minutes in place of 10. A second push
+   cancelled the run that waited, in about 15 seconds. A run by hand with a
+   number ran at once. It cancelled nothing, and nothing cancelled it.
+4. The approvals after a refresh. A curator approved two pull requests,
+   merged the first one, then the App refreshed the second one. The second
+   one stayed approved, with and without the rule "Dismiss stale pull
+   request approvals when new commits are pushed" of a ruleset. With the
+   rule on, GitHub moved the approval to the merge commit. So GitHub does
+   not see a merge of the base branch as a new change to review.
+5. The limits of GitHub with 25 open contributions. The App opened 25 pull
+   requests, then one pass refreshed the 25: 75 requests that write, in 101
+   seconds. There was no 403, no 429 and no secondary rate limit, and 4728
+   requests of 5000 were left in the hour. The 25 CI runs passed in less
+   than 2 minutes.
+
+Not tested: an App of the organization, a private data repository, and the
+action `refresh/` itself. Step (c) runs the action on the test repository.
 
 ### Edit an open contribution
 
