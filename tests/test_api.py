@@ -458,3 +458,169 @@ async def test_default_file_limit_is_5000(tmp_path):
     assert r.status_code == 200, r.text
     r = await client.post("/validate", files=files(*(f"{i}.csv" for i in range(5001))))
     assert r.status_code == 400 and "Too many files" in r.json()["detail"]
+
+
+# PUT /contributions/{number}: the edit.
+
+OWNER = Person("p-1", "Ada", "ada@example.org")
+
+
+async def opened(person=OWNER, names=("good.csv",), **kw):
+    """A client signed in as `person`, and one contribution of OWNER."""
+    repo = fake()
+    client, _ = make(repo, identity=signed_in(person), **kw)
+    bundle = {n: b"a,b\n1,2\n" for n in names}
+    await sink(repo).submit(bundle, Contributor(**PERSON), Report([]), person=OWNER)
+    return client, repo
+
+
+def head(repo, number=1):
+    return repo.heads[repo.pulls[number - 1]["branch"]]
+
+
+async def put(client, repo, *names, number=1, **data):
+    data = {"head_sha": head(repo, number), **data}
+    return await client.put(f"/contributions/{number}", data=data, files=files(*names))
+
+
+async def test_the_owner_edits_with_put():
+    client, repo = await opened()
+    r = await put(client, repo, "good.csv", "more.csv")
+    assert r.status_code == 200, r.text
+    body = r.json()
+    assert body["valid"] and body["number"] == 1
+    assert body["head_sha"] == head(repo) and body["url"] == repo.pulls[0]["url"]
+    assert body["id"] == repo.pulls[0]["branch"].removeprefix("contrib/")
+    assert set(repo.commits[-1]["files"]) == {"more.csv"}
+    assert "Edited-by" not in repo.commits[-1]["message"]
+
+
+async def test_a_curator_edits_with_put_and_another_person_gets_403():
+    client, repo = await opened(Person("c-1", "Carl", "c@x.org", curator=True))
+    r = await put(client, repo, "good.csv", "more.csv")
+    assert r.status_code == 200, r.text
+    assert "Edited-by: Carl <c@x.org>" in repo.commits[-1]["message"]
+    for person in (Person("e-1"), Person("p-1", contributor=False)):
+        client, repo = await opened(person)
+        r = await put(client, repo, "more.csv")
+        assert r.status_code == 403 and len(repo.commits) == 1
+
+
+async def test_put_needs_a_sign_in():
+    client, repo = await opened(None)
+    assert (await put(client, repo, "good.csv")).status_code == 401
+
+
+async def test_put_on_a_branch_that_moved_is_409_with_the_head():
+    client, repo = await opened()
+    old = head(repo)
+    branch = repo.pulls[0]["branch"]
+    await repo.commit_on_branch(branch, old, {"x.csv": b"x"}, "by hand")
+    r = await put(client, repo, "good.csv", head_sha=old)
+    assert r.status_code == 409
+    assert r.json()["reason"] == "edited" and r.json()["head_sha"] == head(repo)
+
+
+@pytest.mark.parametrize("case", ["closed", "fork", "unknown"])
+async def test_put_on_what_is_not_an_open_contribution_is_404(case):
+    client, repo = await opened()
+    if case == "unknown":
+        r = await client.put(
+            "/contributions/7", data={"head_sha": "x"}, files=files("good.csv")
+        )
+    else:
+        if case == "closed":
+            repo.pulls[0]["open"] = False
+        else:
+            repo.pulls[0]["fork"] = True
+        r = await put(client, repo, "good.csv")
+    assert r.status_code == 404
+
+
+async def test_put_with_errors_or_a_refusal_is_422():
+    client, repo = await opened()
+    r = await put(client, repo, "bad.csv")
+    assert r.status_code == 422 and not r.json()["valid"]
+    r = await put(client, repo, ".github/x.csv")
+    assert r.status_code == 422
+    assert r.json()["issues"][-1]["message"] == "This path is protected"
+    assert len(repo.commits) == 1
+
+
+@pytest.mark.parametrize(
+    "data,detail",
+    [
+        ({"head_sha": ""}, "Field 'head_sha' is required"),
+        ({"keep": "{"}, None),
+        ({"keep": "[]"}, "Field 'keep' must map each path to a path"),
+        ({"keep": '{"a.csv": 1}'}, "Field 'keep' must map each path to a path"),
+    ],
+)
+async def test_put_with_a_bad_field_is_422(data, detail):
+    client, repo = await opened()
+    r = await put(client, repo, "good.csv", **data)
+    assert r.status_code == 422
+    if detail:
+        assert r.json()["detail"] == detail
+
+
+@pytest.mark.parametrize(
+    "keep,message",
+    [
+        ({"photo.jpg": "good.csv"}, "Unexpected file: not part of the template"),
+        ({"../a.csv": "good.csv"}, "Unsafe path: '../a.csv'"),
+        ({"more.csv": "good.csv"}, "This file is sent and kept at the same time"),
+    ],
+)
+async def test_a_kept_path_follows_the_rules_of_the_upload(keep, message):
+    client, repo = await opened()
+    r = await put(client, repo, "more.csv", keep=json.dumps(keep))
+    assert r.status_code == 422
+    assert message in [i["message"] for i in r.json()["issues"]]
+
+
+async def test_put_keeps_a_file_and_strips_no_top_folder():
+    client, repo = await opened(names=("good.csv", "keep.csv"))
+    keep = json.dumps({"keep.csv": "keep.csv"})
+    r = await put(client, repo, "sub/new.csv", keep=keep)
+    assert r.status_code == 200, r.text
+    tree = repo.branches[repo.pulls[0]["branch"]]
+    assert "sub/new.csv" in tree and "keep.csv" in tree and "good.csv" not in tree
+    assert set(repo.commits[-1]["files"]) == {"sub/new.csv"}
+
+
+async def test_put_answers_502_when_the_host_fails():
+    client, repo = await opened()
+    repo.fail_on = "commit_on_branch"
+    assert (await put(client, repo, "more.csv")).status_code == 502
+
+
+async def test_put_shares_the_rate_limit_and_the_switch_of_post():
+    client, repo = await opened(rate_limit=(1, 3600))
+    r = await client.post("/contributions", data=PERSON, files=files("x.csv"))
+    assert r.status_code == 201
+    assert (await put(client, repo, "more.csv", number=1)).status_code == 429
+    client, repo = await opened(enabled=False)
+    assert (await put(client, repo, "more.csv")).status_code == 503
+
+
+async def test_no_put_route_without_identity_or_update():
+    client, repo = make()
+    r = await client.put("/contributions/1", data={"head_sha": "x"})
+    assert r.status_code in (404, 405)
+
+    class NoUpdate:
+        async def open_count(self, person_id=None):
+            return 0
+
+        async def submit(self, bundle, contributor, report, *, person=None):
+            raise AssertionError
+
+    app = FastAPI()
+    pipeline = Pipeline(validate, NoUpdate())
+    app.include_router(
+        contribution_router(pipeline, allow=["*.csv"], identity=signed_in(OWNER))
+    )
+    client = httpx.AsyncClient(transport=httpx.ASGITransport(app), base_url="http://t")
+    r = await client.put("/contributions/1", data={"head_sha": "x"})
+    assert r.status_code in (404, 405)

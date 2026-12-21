@@ -37,11 +37,18 @@ class BranchExists(Exception):
 
 
 class BranchMoved(Exception):
-    """The branch head is not the commit the edit started from."""
+    """The branch head is not the commit the edit started from.
 
-    def __init__(self, branch: str) -> None:
+    reason: "edited" when someone changed the contribution. head_sha: the head of
+    the branch now, when the library knows it."""
+
+    def __init__(
+        self, branch: str, *, reason: str = "edited", head_sha: str = ""
+    ) -> None:
         super().__init__(f"branch {branch} moved")
         self.branch = branch
+        self.reason = reason
+        self.head_sha = head_sha
 
 
 @dataclass(frozen=True)
@@ -159,17 +166,18 @@ class Repo(Protocol):
         self,
         branch: str,
         head: str,
-        files: dict[str, bytes],
+        files: Mapping[str, Source],
         message: str,
         *,
         deletions: Sequence[str] = (),
         author: tuple[str, str] | None = None,
-        known: dict[str, str] | None = None,
+        known: Mapping[str, str] | None = None,
     ) -> str:
         """Add one commit on top of `head` to `branch` and return its sha.
-        Skip each file whose blob sha equals `known[path]`. Return `head` and
-        move nothing when there is nothing to write. Raise `BranchMoved` when
-        the head of `branch` is no longer `head`."""
+        Skip each file whose blob sha equals `known[path]`. A `Blob` is not sent
+        again, and a `Path` is read just before it is sent. Return `head` and
+        move nothing when there is nothing to write. Move the branch without
+        force: raise `BranchMoved` when its head is no longer `head`."""
 
     async def update_pull_body(self, number: int, body: str) -> None:
         """Replace the body of the pull request."""
@@ -187,7 +195,8 @@ class Repo(Protocol):
         newest first, at most `limit`."""
 
     async def get_pull(self, number: int) -> PullInfo:
-        """One pull request, open or closed."""
+        """One pull request, open or closed. Raise LookupError when there is no
+        pull request with this number."""
 
     async def pull_commits(self, number: int) -> list[CommitInfo]:
         """The commits of the pull request, the oldest first."""

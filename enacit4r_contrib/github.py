@@ -180,7 +180,7 @@ class GitHubRepo:
         *,
         deletions: Sequence[str] = (),
         author: tuple[str, str] | None = None,
-        known: dict[str, str] | None = None,
+        known: Mapping[str, str] | None = None,
     ) -> str:
         """Make one commit on top of the commit `parent` and return its sha.
 
@@ -254,12 +254,12 @@ class GitHubRepo:
         self,
         branch: str,
         head: str,
-        files: dict[str, bytes],
+        files: Mapping[str, Source],
         message: str,
         *,
         deletions: Sequence[str] = (),
         author: tuple[str, str] | None = None,
-        known: dict[str, str] | None = None,
+        known: Mapping[str, str] | None = None,
     ) -> str:
         sha = await self.commit_tree(
             head, files, message, deletions=deletions, author=author, known=known
@@ -350,7 +350,12 @@ class GitHubRepo:
         return out[:limit]
 
     async def get_pull(self, number: int) -> PullInfo:
-        resp = await self._gh.rest.pulls.async_get(self.owner, self.name, number)
+        try:
+            resp = await self._gh.rest.pulls.async_get(self.owner, self.name, number)
+        except RequestFailed as e:
+            if e.response.status_code == 404:
+                raise LookupError(f"no pull request #{number}") from e
+            raise
         return _pull_info(resp.parsed_data)
 
     async def pull_commits(self, number: int) -> list[CommitInfo]:

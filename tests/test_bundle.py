@@ -5,8 +5,17 @@ import zipfile
 
 import pytest
 
-from enacit4r_contrib.bundle import BundleError, FileBundle, read_upload, source
+from enacit4r_contrib.bundle import (
+    BundleError,
+    FileBundle,
+    keep_file,
+    kept_files,
+    matches,
+    read_upload,
+    source,
+)
 from enacit4r_contrib.issues import Issue
+from enacit4r_contrib.repo import Blob
 
 ALLOW = ["*.csv", "*.zip"]
 
@@ -301,3 +310,40 @@ def test_source_gives_the_bytes_or_the_local_file(tmp_path):
     for empty in ({}, FileBundle(tmp_path)):
         with pytest.raises(KeyError):
             source(empty, "a.jpg")
+
+
+def test_a_kept_file_gives_its_blob(tmp_path):
+    blob = Blob("ab" * 20)
+    bundle = FileBundle(tmp_path)
+    bundle.add("a.csv", b"1")
+    assert keep_file(bundle, "w1.jpg", b"pointer", blob) is bundle
+    assert bundle["w1.jpg"] == b"pointer"  # what git holds, for the validator
+    assert source(bundle, "w1.jpg") == blob
+    assert kept_files(bundle) == {"w1.jpg": blob}
+    bundle.add("w1.jpg", b"new")  # sent again: not kept anymore
+    assert source(bundle, "w1.jpg") == bundle.path("w1.jpg") and not kept_files(bundle)
+
+
+def test_a_dict_bundle_is_copied_to_keep_a_file():
+    blob = Blob("ab" * 20)
+    sent = {"a.csv": b"1"}
+    bundle = keep_file(sent, "w1.jpg", b"pointer", blob)
+    assert sent == {"a.csv": b"1"} and kept_files(sent) == {}
+    assert bundle == {"a.csv": b"1", "w1.jpg": b"pointer"}
+    assert source(bundle, "w1.jpg") == blob and source(bundle, "a.csv") == b"1"
+    again = keep_file(bundle, "w2.jpg", b"p2", blob)
+    assert again is bundle and set(kept_files(again)) == {"w1.jpg", "w2.jpg"}
+
+
+def test_strip_top_folder_false_keeps_the_folder():
+    items = [("walls/a.csv", b"1")]
+    bundle, issues = read_upload(items, allow=["*.csv"], strip_top_folder=False)
+    assert list(bundle) == ["walls/a.csv"] and issues == []
+    bundle, _ = read_upload(items, allow=["*.csv"])
+    assert list(bundle) == ["a.csv"]
+
+
+def test_matches():
+    assert matches("a/X.CSV", ["*.csv"], ignore_case=True)
+    assert not matches("a/X.CSV", ["*.csv"])
+    assert not matches("a.txt", ["*.csv"])

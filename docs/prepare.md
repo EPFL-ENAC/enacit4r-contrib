@@ -39,7 +39,7 @@ anything.
 | -------- | ---------- |
 | `bundle` | The upload. The files stay on the disk. `source(bundle, path)` gives a value for `Changes` and not the bytes |
 | `base`   | The base branch at one commit: `base.sha`, `base.paths` (each path with its blob sha), `base.tables` (the list of the tables) and `await base.read(path)`. There is no checkout |
-| `taken`  | The ids in use: `taken.base` (the base tables), `taken.open` (each open contribution, by pull request number) and `taken.own` (empty, for the edit of a later release). `taken.ids(path)` gives all of them |
+| `taken`  | The ids in use: `taken.base` (the base tables), `taken.open` (each open contribution, by pull request number) and `taken.own` (on an [edit](sinks.md#edit-an-open-contribution), the rows that this contribution already has, else empty). `taken.ids(path)` gives all of them |
 
 `prepare` gives back a `Changes`:
 

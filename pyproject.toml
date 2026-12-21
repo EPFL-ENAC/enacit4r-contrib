@@ -12,6 +12,8 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
+# lfs.py alone, for a project on another git host.
+lfs = ["httpx2>=2.16,<3"]
 github = [
     "githubkit[auth-app]>=0.17.1,<0.18",
     # githubkit moves to httpx2 and warns on plain httpx.

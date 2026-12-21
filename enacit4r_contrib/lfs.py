@@ -1,5 +1,8 @@
-"""Git LFS uploads: a file that matches a tracked pattern goes to the LFS server,
-and the commit holds its pointer file. Install the `github` extra.
+"""Git LFS: a file that matches a tracked pattern goes to the LFS server, and the
+commit holds its pointer file. `LfsStore.download` reads the file back.
+
+Install the `lfs` extra. The `github` extra has it too. This module needs no
+package of a git host.
 
 Written from the Git LFS specification (batch API and pointer format):
 https://github.com/git-lfs/git-lfs/tree/main/docs
@@ -8,6 +11,7 @@ https://github.com/git-lfs/git-lfs/tree/main/docs
 import asyncio
 import fnmatch
 import hashlib
+import re
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
 from pathlib import Path
 
@@ -39,6 +43,22 @@ class LfsError(Exception):
 def pointer(data: bytes) -> bytes:
     """The pointer file that git commits in place of `data`."""
     return _pointer(hashlib.sha256(data).hexdigest(), len(data))
+
+
+_POINTER = re.compile(
+    rb"version https://git-lfs\.github\.com/spec/v1\n"
+    rb"(?:[a-z0-9.-]+ [^\n]*\n)*?"  # other keys, sorted, before oid and size
+    rb"oid sha256:([0-9a-f]{64})\n"
+    rb"size (0|[1-9][0-9]{0,18})\n?"
+)
+
+
+def _read_pointer(data: bytes) -> tuple[str, int]:
+    """(SHA256, size) of a pointer file. Raise `LfsError` for another file."""
+    match = _POINTER.fullmatch(data)
+    if match is None:
+        raise LfsError("This file is not an LFS pointer")
+    return match[1].decode(), int(match[2])
 
 
 def _pointer(oid: str, size: int) -> bytes:
@@ -174,6 +194,64 @@ class LfsStore:
             out[path] = _pointer(oid, size)
         await self._upload(objects)
         return out
+
+    async def download(self, pointer: bytes) -> AsyncIterator[bytes]:
+        """The content of the object that `pointer` names, in chunks. Raise
+        `LfsError` when `pointer` is not a pointer, when the server refuses, or
+        at the end when the content is not the one of the pointer."""
+        oid, size = _read_pointer(pointer)
+        client = self._client or httpx2.AsyncClient(timeout=self.timeout)
+        try:
+            user, password = await self.credentials()
+            auth = httpx2.BasicAuth(user, password)
+            answer = await client.post(
+                f"{self.url}/objects/batch",
+                auth=auth,
+                headers={"Accept": MEDIA_TYPE, "Content-Type": MEDIA_TYPE},
+                json={
+                    "operation": "download",
+                    "transfers": ["basic"],
+                    "objects": [{"oid": oid, "size": size}],
+                    "hash_algo": "sha256",
+                },
+            )
+            if answer.status_code != 200:
+                raise LfsError(
+                    f"LFS batch answered {answer.status_code}: {_message(answer)}"
+                )
+            obj = next(
+                (o for o in answer.json().get("objects", []) if o.get("oid") == oid),
+                None,
+            )
+            if obj is None:
+                raise LfsError(f"LFS batch did not answer for {oid}")
+            if "error" in obj:
+                e = obj["error"]
+                raise LfsError(f"LFS refused {oid}: {e.get('code')} {e.get('message')}")
+            action = (obj.get("actions") or {}).get("download")
+            if action is None:
+                raise LfsError(f"LFS gave no download for {oid}")
+            action = self._auth(action, auth)
+            request = client.build_request(
+                "GET", action["href"], headers=action.get("header", {})
+            )
+            r = await client.send(request, auth=action.get("auth"), stream=True)
+            try:
+                if r.status_code != 200:
+                    await r.aread()
+                    raise LfsError(f"LFS download answered {r.status_code}")
+                digest, n = hashlib.sha256(), 0
+                async for chunk in r.aiter_bytes(CHUNK):
+                    digest.update(chunk)
+                    n += len(chunk)
+                    yield chunk
+                if n != size or digest.hexdigest() != oid:
+                    raise LfsError(f"LFS gave another content for {oid}")
+            finally:
+                await r.aclose()
+        finally:
+            if self._client is None:
+                await client.aclose()
 
     async def upload(self, blobs: Sequence[bytes]) -> None:
         await self._upload({hashlib.sha256(b).hexdigest(): (b, len(b)) for b in blobs})

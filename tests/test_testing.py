@@ -118,3 +118,26 @@ async def test_a_pull_from_a_fork():
     assert (await repo.get_pull(1)).fork is False
     repo.pulls[0]["fork"] = True
     assert [p.fork for p in await repo.open_pulls()] == [True]
+
+
+async def test_commit_on_branch_takes_a_blob_and_a_path(tmp_path):
+    repo, head = await make()
+    (tmp_path / "t.txt").write_bytes(b"T")
+    files = {"n2.txt": Blob(blob_sha(b"n")), "t.txt": tmp_path / "t.txt"}
+    known = {"new.txt": blob_sha(b"n")}
+    sha = await repo.commit_on_branch(
+        "c", head, {**files, "new.txt": Blob(blob_sha(b"n"))}, "m", known=known
+    )
+    assert repo.branches["c"]["n2.txt"] == b"n" and repo.branches["c"]["t.txt"] == b"T"
+    assert set(repo.commits[-1]["files"]) == {"n2.txt", "t.txt"}
+    assert repo.heads["c"] == sha
+
+
+async def test_branch_moved_gives_the_head_and_get_pull_an_unknown_number():
+    repo, head = await make()
+    with pytest.raises(BranchMoved) as info:
+        await repo.commit_on_branch("c", "old", {"a.txt": b"A"}, "edit")
+    assert (info.value.reason, info.value.head_sha) == ("edited", head)
+    for number in (0, 2):
+        with pytest.raises(LookupError):
+            await repo.get_pull(number)

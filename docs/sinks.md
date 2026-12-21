@@ -3,7 +3,8 @@
 A sink stores a valid contribution so that a person can review it. The
 library gives two sinks. `PullRequestSink` opens a pull request on the
 data repository. `DraftSink` saves a draft in storage. This page tells
-you what `PullRequestSink` writes.
+you what `PullRequestSink` writes, and how it edits an open
+contribution.
 
 ## What PullRequestSink writes
 
@@ -20,7 +21,7 @@ other file goes at its own path.
 | Files              | What `prepare` gives, at their real paths                   |
 | Commit message     | `Data contribution from <name>`, with the trailers          |
 | Pull request title | `Data contribution: <name> (<institution>)`                 |
-| Pull request body  | The contributor, the files of the upload, the warnings and the notes of `prepare` |
+| Pull request body  | The contributor, then a marker line, then the files of the upload, the warnings and the notes of `prepare` |
 
 An example ID is `2026-11-19-ada-lovelace-3f9a1c`. The sink returns a
 `PullReceipt` with the ID, the URL, the `number` of the pull request and
@@ -123,6 +124,98 @@ Submitter-id: 4f1c2d9e-...
 
 Without `identity`, there is no id and no trailer.
 
+## Edit an open contribution
+
+`update` adds one commit to the pull request of a contribution. The
+route `PUT /contributions/{number}` of the router calls it (read
+[HTTP API](http-api.md#edit-a-contribution)).
+
+```python
+report, receipt = await sink.update(
+    number,
+    head_sha,
+    bundle,
+    person,
+    check=check,
+    keep={"07_fig_setup/W1.jpg": "data/07_fig_setup/fig_setup_0251.jpg"},
+)
+```
+
+| Argument   | What it is                                                     |
+| ---------- | -------------------------------------------------------------- |
+| `number`   | The number of the pull request                                 |
+| `head_sha` | The head of the branch that the person saw. The read route and each `PullReceipt` give it |
+| `bundle`   | The new upload: the files that changed, and each table again   |
+| `person`   | The `Person` who edits                                         |
+| `check`    | An async function that checks the full bundle and gives a `Report`. The router gives the issues of the intake, then `Pipeline.check` |
+| `keep`     | The files of the pull request that stay: the path in the upload, then the path in the pull request |
+
+The sink does these steps:
+
+1. It reads the pull request. If the pull request is closed, comes from
+   a fork, goes into another base branch, or has a branch that does not
+   start with `branch_prefix`, the sink raises `NotAContribution`.
+2. The person must be the owner with `contributor`, or a curator. Else
+   the sink raises `NotAllowed`. The owner is the `Submitter-id` of the
+   first commit. A contribution with no `Submitter-id` (older than
+   0.10.0) belongs to the address of `Submitted-by`. The sink compares it
+   with `Person.email` and `Person.other_emails`, in any case.
+3. If `head_sha` is not the head of the branch, the sink raises
+   `BranchMoved`. Its `head_sha` is the head now, and its `reason` is
+   `edited`.
+4. It adds the kept files to the bundle, then calls `check`. If the
+   report has errors, `update` gives the report and no receipt.
+5. It calls `prepare`. Here `base` is the commit that the contribution
+   started from (the merge base), not the head of the base branch. Thus
+   the rows of other people are not in the diff, and an edit also works
+   when the git host shows a conflict. `taken.base` has the ids of the
+   head of the base branch, so a new id is never one that was merged
+   since. `taken.own` has the rows that the contribution already has,
+   without an id that the base or an older contribution has now.
+6. It checks the files with the rules of `submit`, then writes one
+   commit. A file that the pull request added and that `prepare` does
+   not give anymore is deleted. A table that `prepare` does not give
+   anymore gets back the rows of the start commit.
+7. It writes the new files, warnings and notes in the body of the pull
+   request, after the marker line. The part about the contributor stays.
+
+The commit repeats the trailers of the first commit. If the editor is
+not the owner, the commit has one more trailer:
+
+```text
+Edited-by: Carl <carl@epfl.ch>
+```
+
+The sink also raises `BranchMoved` when the branch moves during the
+edit. It raises `Refused` for a protected path, a kept file that is not
+in the pull request, or an id in use. If someone changed rows of the
+base table on the branch by hand, the sink raises `Refused` too: finish
+this contribution on the git host. `update` holds the same lock as
+`submit`.
+
+### Kept files
+
+A photo does not travel again. The browser sends only the files that
+changed. It names in `keep` each file of the pull request that stays.
+In eesd, the ingest renames the photos, so the two paths are not the
+same:
+
+```json
+{ "07_fig_setup/W1.jpg": "data/07_fig_setup/fig_setup_0251.jpg" }
+```
+
+- The right path must be a file that the pull request adds. A table
+  can't be kept: send it again.
+- The sink puts in the bundle what git holds. For a photo in Git LFS,
+  this is the pointer file. Thus your validator must accept a pointer
+  for a kept file. `kept_files(bundle)` in `enacit4r_contrib.bundle`
+  gives the kept files of a bundle.
+- `source(bundle, path)` gives a `Blob` for a kept file: the sha that git
+  already has. The sink writes this sha at the path that `prepare`
+  gives. It sends nothing, to the git host or to the LFS server.
+- A file of the pull request that is not in the bundle and not in
+  `keep` leaves the pull request. This is how a person removes a photo.
+
 ## Add trailers to the commit message
 
 `enacit4r_contrib.trailers.build_commit_message` writes the standard
@@ -174,11 +267,23 @@ sink = PullRequestSink(repo, base="main", lfs=lfs)
   the file never sits in memory. The sink gives it only the files that
   match a pattern, as `prepare` gives them.
 - A table cannot match a pattern: the sink raises `TableError`.
+- A kept file is a `Blob`, so the sink does not upload it again.
 - `client_credentials(token_url, client_id, client_secret)` gets a new
   token with the OAuth 2 client credentials grant (for example a Keycloak
   service account) and answers the user `git` with the token as the
   password. Any other async function that answers `(user, password)`
   works too.
+
+`download(pointer)` reads an object back from the LFS server, in
+chunks. The [file route](curation.md#the-routes-of-a-review-page) uses
+it, so a review page shows the photo and not its pointer. It raises
+`LfsError` when the file is not a pointer, when the server refuses, or
+at the end when the content does not have the sha256 of the pointer.
+Nobody has tested a download from the LFS server of eesd yet.
+
+`lfs.py` needs only `httpx2`. It does not use the packages of GitHub.
+Install the extra `lfs` for it. The extra `github` has it too, so a
+project on GitHub changes nothing.
 
 ## Write a different sink
 
@@ -194,6 +299,9 @@ inherit from a base class.
 The pipeline gives `person` and `person_id` only when the project has an
 `identity`. Thus a sink of a project without `identity` can leave them
 out.
+
+The router adds the edit route only when the sink has an `update`
+method, with the arguments of `PullRequestSink.update`.
 
 For the draft-in-storage pattern, use `DraftSink`. It saves each
 contribution as a draft in a folder, in S3, or in a database. A draft

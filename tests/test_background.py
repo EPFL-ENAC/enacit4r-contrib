@@ -4,7 +4,7 @@ import asyncio
 
 import httpx
 from fastapi import FastAPI
-from test_api import PERSON, files, validate
+from test_api import PERSON, files, head, opened, put, validate
 
 from enacit4r_contrib import Pipeline, contribution_router
 from enacit4r_contrib.pipeline import Receipt
@@ -255,3 +255,20 @@ async def test_a_refusal_of_the_sink_is_done_with_422_and_its_issues(tmp_path):
     assert body["status"] == 422 and body["result"]["valid"] is False
     assert body["result"]["issues"][0]["message"] == "This path is protected"
     assert list(tmp_path.iterdir()) == []
+
+
+async def test_put_answers_202_then_the_job_gives_the_answer_of_the_edit(tmp_path):
+    client, repo = await opened(background=True, tmpdir=str(tmp_path))
+    r = await put(client, repo, "good.csv", "more.csv")
+    assert r.status_code == 202, r.text
+    body = await done(client, r.json()["job"])
+    assert body["status"] == 200 and body["result"]["number"] == 1
+    assert body["result"]["head_sha"] == head(repo)
+    # A branch that moved is the status of the job, with the head.
+    old = head(repo)
+    branch = repo.pulls[0]["branch"]
+    await repo.commit_on_branch(branch, old, {"x.csv": b"x"}, "by hand")
+    r = await put(client, repo, "good.csv", head_sha=old)
+    body = await done(client, r.json()["job"])
+    assert body["status"] == 409 and body["result"]["head_sha"] == head(repo)
+    assert list(tmp_path.iterdir()) == []  # each job removed its folder

@@ -162,22 +162,28 @@ class FakeRepo:
         self,
         branch: str,
         head: str,
-        files: dict[str, bytes],
+        files: Mapping[str, Source],
         message: str,
         *,
         deletions: Sequence[str] = (),
         author: tuple[str, str] | None = None,
-        known: dict[str, str] | None = None,
+        known: Mapping[str, str] | None = None,
     ) -> str:
         self._maybe_fail("commit_on_branch")
         if self.heads.get(branch) != head:
-            raise BranchMoved(branch)
+            raise BranchMoved(branch, head_sha=self.heads.get(branch, ""))
         known = known or {}
         tree = self.branches[branch]
-        changed = {
-            p: data for p, data in files.items() if known.get(p) != blob_sha(data)
+        written = {
+            p: self._bytes(content)
+            for p, content in files.items()
+            if not (isinstance(content, Blob) and known.get(p) == content.sha)
         }
-        changed = {p: data for p, data in changed.items() if tree.get(p) != data}
+        changed = {
+            p: data
+            for p, data in written.items()
+            if known.get(p) != blob_sha(data) and tree.get(p) != data
+        }
         gone = [p for p in deletions if p in tree]
         if not changed and not gone:
             return head
@@ -196,13 +202,18 @@ class FakeRepo:
         )
         return self._record(branch, head)
 
+    def _pull(self, number: int) -> dict:
+        if not 1 <= number <= len(self.pulls):
+            raise LookupError(f"no pull request #{number}")
+        return self.pulls[number - 1]
+
     async def update_pull_body(self, number: int, body: str) -> None:
         self._maybe_fail("update_pull_body")
-        self.pulls[number - 1]["body"] = body
+        self._pull(number)["body"] = body
 
     async def pull_files(self, number: int) -> list[PullFile]:
         self._maybe_fail("pull_files")
-        pull = self.pulls[number - 1]
+        pull = self._pull(number)
         base = self.branches.get(pull["base"], self.files)
         return [
             PullFile(p, "modified" if p in base else "added", blob_sha(data))
@@ -278,11 +289,11 @@ class FakeRepo:
 
     async def get_pull(self, number: int) -> PullInfo:
         self._maybe_fail("get_pull")
-        return self._pull_info(self.pulls[number - 1])
+        return self._pull_info(self._pull(number))
 
     async def pull_commits(self, number: int) -> list[CommitInfo]:
         self._maybe_fail("pull_commits")
-        branch = self.pulls[number - 1]["branch"]
+        branch = self._pull(number)["branch"]
         out = []
         for c in self.commits:
             if c["branch"] != branch:

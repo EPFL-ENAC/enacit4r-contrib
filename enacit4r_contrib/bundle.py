@@ -10,13 +10,13 @@ import tarfile
 import tempfile
 import zipfile
 import zlib
-from collections.abc import Iterator, Mapping
+from collections.abc import Iterable, Iterator, Mapping
 from pathlib import Path
 from typing import IO
 
 from enacit4r_contrib.issues import Issue
 from enacit4r_contrib.pipeline import Bundle
-from enacit4r_contrib.repo import Source
+from enacit4r_contrib.repo import Blob, Source
 
 JUNK_NAMES = {".DS_Store", "Thumbs.db", "desktop.ini"}
 ARCHIVE_ERRORS = (
@@ -42,11 +42,15 @@ class BundleError(Exception):
 class FileBundle(Mapping[str, bytes]):
     """A bundle whose files stay on disk, in `dir`. `bundle[path]` reads one
     file. To keep memory low, read one file at a time: `dict(bundle)` or
-    `sorted(bundle.items())` read them all."""
+    `sorted(bundle.items())` read them all.
+
+    `kept` has the files that an edit keeps from the pull request, with their
+    blob in the repository."""
 
     def __init__(self, dir: str | Path, files: Mapping[str, Path] = ()):
         self.dir = Path(dir)
         self.files: dict[str, Path] = dict(files)
+        self.kept: dict[str, Blob] = {}
 
     def __getitem__(self, path: str) -> bytes:
         return self.files[path].read_bytes()
@@ -69,12 +73,56 @@ class FileBundle(Mapping[str, bytes]):
         with tempfile.NamedTemporaryFile(dir=self.dir, delete=False) as f:
             f.write(data)
         self.files[path] = Path(f.name)
+        self.kept.pop(path, None)
+
+    def keep(self, path: str, data: bytes, blob: Blob) -> None:
+        """Add a file that the pull request already has. `data` is what git
+        holds, so the pointer for a file in LFS. The sink writes `blob` again
+        and sends nothing."""
+        self.add(path, data)
+        self.kept[path] = blob
+
+
+class _KeptDict(dict):
+    """A dict bundle with kept files."""
+
+    def __init__(self, files: Mapping[str, bytes]) -> None:
+        super().__init__(files)
+        self.kept: dict[str, Blob] = dict(kept_files(files))
+
+
+def keep_file(bundle: Bundle, path: str, data: bytes, blob: Blob) -> Bundle:
+    """`bundle` with the kept file `path`. A `FileBundle` changes in place. A
+    dict is copied first."""
+    if isinstance(bundle, FileBundle):
+        bundle.keep(path, data, blob)
+        return bundle
+    out = bundle if isinstance(bundle, _KeptDict) else _KeptDict(bundle)
+    out[path] = data
+    out.kept[path] = blob
+    return out
+
+
+def kept_files(bundle: Bundle) -> Mapping[str, Blob]:
+    """The files of `bundle` that an edit keeps from the pull request, with
+    their blob. A validator can accept an LFS pointer for these ones only."""
+    return getattr(bundle, "kept", {})
 
 
 def source(bundle: Bundle, path: str) -> Source:
-    """What to give to `Changes` for the file `path`: its local file for a
-    `FileBundle`, so the bytes stay on the disk, or its bytes for a dict."""
+    """What to give to `Changes` for the file `path`: the `Blob` of a kept file,
+    so nothing is sent again, its local file for a `FileBundle`, so the bytes
+    stay on the disk, or its bytes for a dict."""
+    if path in (kept := kept_files(bundle)):
+        return kept[path]
     return bundle.path(path) if isinstance(bundle, FileBundle) else bundle[path]
+
+
+def matches(path: str, globs: Iterable[str], *, ignore_case: bool = False) -> bool:
+    """True if `path` matches one of the `allow` or `skip` globs."""
+    if ignore_case:
+        path, globs = path.lower(), [g.lower() for g in globs]
+    return any(fnmatch.fnmatchcase(path, glob) for glob in globs)
 
 
 def read_upload(
@@ -88,6 +136,7 @@ def read_upload(
     ignore_case: bool = False,
     unexpected: str = "Unexpected file: not part of the template",
     dir: str | Path | None = None,
+    strip_top_folder: bool = True,
 ) -> tuple[Bundle, list[Issue]]:
     """Each item is (name, bytes or a binary file). An archive is read from its
     file, one entry at a time.
@@ -97,12 +146,10 @@ def read_upload(
     the upload size. The caller removes `dir`.
 
     ignore_case=True: `allow` and `skip` globs match in any case (`*.ply`
-    matches `X.PLY`). The bundle keeps the original case of each path."""
+    matches `X.PLY`). The bundle keeps the original case of each path.
 
-    def matches(path: str, globs) -> bool:
-        if ignore_case:
-            path, globs = path.lower(), [g.lower() for g in globs]
-        return any(fnmatch.fnmatchcase(path, glob) for glob in globs)
+    strip_top_folder=True: when all the files are in one folder, this folder
+    leaves their paths (`walls/a.csv` becomes `a.csv`)."""
 
     files: list[tuple[str, bytes | Path]] = []
     total = 0
@@ -134,14 +181,15 @@ def read_upload(
             raise BundleError(f"Upload too large (max {max_total_bytes} bytes)")
         files.append((path, data))
 
-    files = _strip_top_folder(files)
+    if strip_top_folder:
+        files = _strip_top_folder(files)
     bundle: dict[str, bytes | Path] = {}
     issues: list[Issue] = []
     seen: set[str] = set()
     for path, data in files:
         if path in seen:
             issues.append(Issue("Duplicate file", file=path))
-        elif matches(path, skip):
+        elif matches(path, skip, ignore_case=ignore_case):
             issues.append(
                 Issue(
                     "Skipped: this upload does not take this file",
@@ -149,7 +197,7 @@ def read_upload(
                     severity="warning",
                 )
             )
-        elif not matches(path, allow):
+        elif not matches(path, allow, ignore_case=ignore_case):
             issues.append(Issue(unexpected, file=path))
         else:
             bundle[path] = data
