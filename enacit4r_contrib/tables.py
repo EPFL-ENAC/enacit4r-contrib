@@ -25,6 +25,18 @@ class DuplicateIds(TableError):
         super().__init__(f"Duplicate identifiers: {', '.join(ids)}")
 
 
+class TableConflict(TableError):
+    """The two sides changed the same thing. `ids` is empty for the header."""
+
+    def __init__(self, ids: list[str]):
+        self.ids = ids
+        if ids:
+            message = f"The two branches changed the rows {', '.join(ids)}"
+        else:
+            message = "The header rows or the entry of the table changed"
+        super().__init__(message)
+
+
 @dataclass
 class Table:
     header: list[str]  # the names of the columns
@@ -326,3 +338,103 @@ def duplicate_id_issues(
                 )
             )
     return issues
+
+
+_Record = tuple[bytes, list[str]]  # the bytes of a CSV record, and its cells
+
+
+def _split(data: bytes, header_rows: int) -> tuple[bytes, list[bytes], list[_Record]]:
+    """The BOM, the records up to the last header row, and each next record.
+    The same rules as `read_table` for the header rows."""
+    bom = BOM if data.startswith(BOM) else b""
+    top: list[bytes] = []
+    rest: list[_Record] = []
+    seen = 0
+    for rec in csv_records(data[len(bom) :]):
+        row = next(csv.reader(io.StringIO(rec.decode("utf-8"), newline="")), [])
+        blank = not any(c.strip() for c in row)
+        if seen < header_rows:
+            top.append(rec)
+            if not (blank and not seen):
+                seen += 1
+        else:
+            rest.append((rec, [] if blank else row))
+    return bom, top, rest
+
+
+def _by_id(records: list[_Record], i: int) -> dict[str, list[_Record]]:
+    out: dict[str, list[_Record]] = {}
+    for rec, row in records:
+        if row:
+            out.setdefault(_cell(row, i).strip(), []).append((rec, row))
+    return out
+
+
+def _cells(records: list[_Record]) -> list[list[str]]:
+    return [row for _, row in records]
+
+
+def _ending(rec: bytes, eol: bytes) -> bytes:
+    """`rec` with the line ending `eol`."""
+    for end in (b"\r\n", b"\n", b"\r"):
+        if rec.endswith(end):
+            return rec[: -len(end)] + eol
+    return rec + eol
+
+
+def merge_table(old: bytes, head: bytes, new: bytes, table: TableMerge) -> bytes:
+    """`new` with the changes from `old` to `head`, by id. The rows of `new`
+    that do not change keep their bytes. Raise `TableConflict`.
+
+    `old` is the commit that the branch started from, `head` the branch, and
+    `new` the base branch now. A row that the branch adds goes at the end. A
+    row that the branch changes or removes changes in place, when the base
+    branch did not change it."""
+    n = table.header_rows
+    versions = [read_table(v, n) for v in (old, head, new)]
+    if any(v.header_rows != versions[0].header_rows for v in versions):
+        raise TableConflict([])
+    i = _index(versions[0].header, table.id_column)
+    bom, top, new_records = _split(new, n)
+    before = _by_id(_split(old, n)[2], i)
+    after = _by_id(_split(head, n)[2], i)
+    now = _by_id(new_records, i)
+
+    conflicts: list[str] = []
+    replace: dict[str, list[_Record]] = {}
+    append: list[_Record] = []
+    for id_ in dict.fromkeys([*after, *before]):
+        o = _cells(before.get(id_, []))
+        h = _cells(after.get(id_, []))
+        if o == h:
+            continue
+        b = _cells(now.get(id_, []))
+        if not o:
+            if b:
+                conflicts.append(id_)
+            else:
+                append += after[id_]
+        elif b == o:
+            replace[id_] = after.get(id_, [])
+        elif b != h:
+            conflicts.append(id_)
+    if conflicts:
+        raise TableConflict(conflicts)
+    if not replace and not append:
+        return new
+
+    eol = b"\r\n" if b"\r\n" in new else b"\n"
+    out = [bom, *top]
+    done: set[str] = set()
+    for rec, row in new_records:
+        id_ = _cell(row, i).strip() if row else None
+        if id_ is None or id_ not in replace:
+            out.append(rec)
+        elif id_ not in done:
+            done.add(id_)
+            out += [_ending(r, eol) for r, _ in replace[id_]]
+    if append:
+        if not out[-1].endswith((b"\n", b"\r")):
+            out[-1] = _ending(out[-1], eol)
+        out += [_ending(r, eol) for r, _ in append]
+    return b"".join(out)

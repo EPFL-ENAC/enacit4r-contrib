@@ -57,6 +57,14 @@ There are two sinks, one per pattern:
 - Draft in storage: `drafts.DraftSink` saves to a `DraftStore`. `Review` and `review_router` do the
   admin decisions, along `TRANSITIONS`.
 
+After a merge, the other contributions on the same table are in conflict. `refresh.py` repairs them
+with a merge commit (`Repo.merge_commit`), and merges the tables by id (`tables.merge_table`). It
+takes the branches `contrib/` and `withdraw/`. On a conflict it writes nothing on the branch and adds
+one comment. `python -m enacit4r_contrib.refresh` is the command, the composite action `refresh/`
+runs it, and `curation_router` has `POST /contributions/{number}/refresh`. Don't import `refresh`
+from `__init__.py`: `python -m` then warns. A save after a refresh gets 409 with `reason`
+`refreshed`, found with the `Refreshed-from` trailer.
+
 After the PR is open, git itself holds the data about the contribution. The submitter is in the
 trailers of the commit message (`trailers.py`), not in the commit author, because the contributor is
 not a verified GitHub user. `contributions.open_contributions` reads these trailers back, and finds

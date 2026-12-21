@@ -59,7 +59,13 @@ from enacit4r_contrib.tables import (
     added_rows,
     read_table,
 )
-from enacit4r_contrib.trailers import address, build_commit_message, format_trailers
+from enacit4r_contrib.trailers import (
+    REFRESHED_FROM,
+    address,
+    build_commit_message,
+    format_trailers,
+    parse_trailers,
+)
 
 if TYPE_CHECKING:
     from enacit4r_contrib.lfs import LfsStore
@@ -341,7 +347,7 @@ class PullRequestSink:
         if not (person.curator or (owner and person.contributor)):
             raise NotAllowed("Only the owner or a curator can edit this contribution")
         if head_sha != pull.head_sha:
-            raise BranchMoved(pull.head_ref, head_sha=pull.head_sha)
+            raise await self._moved(number, pull.head_ref, head_sha, pull.head_sha)
         # `prepare` gets the commit that the branch started from, so the rows of
         # other people are not in the diff. An edit also works with a conflict.
         old = await read_start(self.repo, self.base, head_sha)
@@ -404,7 +410,7 @@ class PullRequestSink:
                     now = await self.repo.head(pull.head_ref)
                 except Exception:
                     log.exception("could not read the head of %s", pull.head_ref)
-                raise BranchMoved(e.branch, reason=e.reason, head_sha=now) from e
+                raise await self._moved(number, e.branch, head_sha, now) from e
         try:
             body = _edited_body(pull.body, list(bundle), report, changes.notes)
             await self.repo.update_pull_body(number, body)
@@ -412,6 +418,26 @@ class PullRequestSink:
             log.exception("could not write the body of #%s", number)
         id_ = pull.head_ref.removeprefix(self.branch_prefix)
         return report, PullReceipt(id_, pull.url, number, sha)
+
+    async def _moved(
+        self, number: int, branch: str, seen: str, now: str
+    ) -> BranchMoved:
+        """The error of an edit that started from `seen`, when the head of the
+        branch is `now`. The reason is "refreshed" when each commit since `seen`
+        is a refresh: the rows of the person did not change."""
+        reason = "edited"
+        try:
+            commits = await self.repo.pull_commits(number)
+            shas = [c.sha for c in commits]
+            if seen in shas:
+                since = commits[shas.index(seen) + 1 :]
+                if since and all(
+                    parse_trailers(c.message).get(REFRESHED_FROM) for c in since
+                ):
+                    reason = "refreshed"
+        except Exception:
+            log.exception("could not read the commits of #%s", number)
+        return BranchMoved(branch, reason=reason, head_sha=now)
 
     async def _keep(
         self, bundle: Bundle, keep: Mapping[str, str], added: Mapping[str, str]

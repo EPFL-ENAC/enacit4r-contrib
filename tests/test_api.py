@@ -18,6 +18,7 @@ from enacit4r_contrib.bundle import MAX_FILE_BYTES, MAX_TOTAL_BYTES, source
 from enacit4r_contrib.prepare import Changes
 from enacit4r_contrib.sinks import PullRequestSink
 from enacit4r_contrib.testing import FakeRepo
+from enacit4r_contrib.trailers import REFRESHED_FROM, format_trailers
 
 PERSON = {"name": "Ada", "email": "ada@example.org", "institution": "EPFL"}
 TABLES = {".contrib.toml": b'[[tables]]\npath = "table.csv"\n', "table.csv": b"id\n"}
@@ -519,6 +520,19 @@ async def test_put_on_a_branch_that_moved_is_409_with_the_head():
     r = await put(client, repo, "good.csv", head_sha=old)
     assert r.status_code == 409
     assert r.json()["reason"] == "edited" and r.json()["head_sha"] == head(repo)
+
+
+async def test_put_after_a_refresh_is_409_with_refreshed():
+    client, repo = await opened()
+    old = head(repo)
+    branch = repo.pulls[0]["branch"]
+    repo.files["other.csv"] = b"merged"
+    message = format_trailers("Merge main", [(REFRESHED_FROM, old)])
+    await repo.merge_commit(branch, old, await repo.head("main"), {}, message)
+    r = await put(client, repo, "good.csv", head_sha=old)
+    assert r.status_code == 409
+    assert r.json()["reason"] == "refreshed" and r.json()["head_sha"] == head(repo)
+    assert (await put(client, repo, "good.csv", "more.csv")).status_code == 200
 
 
 @pytest.mark.parametrize("case", ["closed", "fork", "unknown"])

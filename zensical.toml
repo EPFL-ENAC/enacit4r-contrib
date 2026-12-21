@@ -19,6 +19,7 @@ nav = [
     { "Merge rows into a table" = "tables.md" },
     { "Prepare the files" = "prepare.md" },
     { "Read open contributions" = "curation.md" },
+    { "Refresh the open contributions" = "refresh.md" },
     { "Drafts in storage" = "drafts.md" },
     { "Adopt the draft pattern" = "adopt.md" },
     { "Testing" = "testing.md" },

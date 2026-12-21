@@ -33,6 +33,7 @@ async def test_commit_on_branch_adds_a_commit_and_moves_the_head():
         "files": {"a.txt": b"A"},
         "deletions": ["b.txt"],
         "author": ("A", "a@x"),
+        "sha": sha,
     }
     assert await repo.pull_files(1) == [
         PullFile("a.txt", "modified", blob_sha(b"A")),
@@ -141,3 +142,57 @@ async def test_branch_moved_gives_the_head_and_get_pull_an_unknown_number():
     for number in (0, 2):
         with pytest.raises(LookupError):
             await repo.get_pull(number)
+
+
+async def test_merge_commit_takes_the_base_and_has_two_parents():
+    repo, head = await make()
+    repo.files["a.txt"] = b"merged"  # a merge on the default branch
+    base = await repo.head("main")
+    assert await repo.merge_base("main", "c") != base
+    sha = await repo.merge_commit(
+        "c",
+        head,
+        base,
+        {"new.txt": Blob(blob_sha(b"n"))},
+        "refresh",
+        deletions=["b.txt"],
+    )
+    assert repo.branches["c"] == {"a.txt": b"merged", "new.txt": b"n"}
+    assert repo.heads["c"] == sha
+    assert repo.commits[-1] == {
+        "branch": "c",
+        "head": head,
+        "merge": base,
+        "message": "refresh",
+        "files": {"new.txt": b"n"},
+        "deletions": ["b.txt"],
+        "sha": sha,
+    }
+    assert await repo.merge_base("main", "c") == base
+    assert [c.sha for c in await repo.pull_commits(1)] == [head, sha]
+    with pytest.raises(BranchMoved) as info:
+        await repo.merge_commit("c", head, base, {}, "again")
+    assert info.value.head_sha == sha
+
+
+async def test_merge_base_after_two_merges_by_hand_is_the_base_of_the_last_refresh():
+    repo, head = await make()
+    repo.files["a.txt"] = b"1"
+    first = await repo.head("main")
+    sha = await repo.merge_commit("c", head, first, {}, "refresh")
+    sha = await repo.commit_on_branch("c", sha, {"new.txt": b"N"}, "edit")
+    repo.files["a.txt"] = b"2"
+    assert await repo.merge_base("main", "c") == first
+    second = await repo.head("main")
+    await repo.merge_commit("c", sha, second, {"new.txt": b"N"}, "refresh")
+    assert await repo.merge_base("main", "c") == second
+
+
+async def test_comment():
+    repo, _ = await make()
+    await repo.comment(1, "hello")
+    await repo.comment(1, "again")
+    assert [(c.id, c.body) for c in repo.comments[1]] == [(1, "hello"), (2, "again")]
+    assert [c.body for c in await repo.pull_comments(1)] == ["hello", "again"]
+    with pytest.raises(LookupError):
+        await repo.comment(9, "nobody")

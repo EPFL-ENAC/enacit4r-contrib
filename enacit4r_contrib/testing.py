@@ -12,8 +12,10 @@
 
 `files` is the default branch. Change it by hand to fake a merge: the head of
 the default branch then moves. Each method records what it did in `branches`,
-`commits`, `pulls`, `reviewers` or `deleted`. `comments` maps a pull request
-number to its comments. `heads` maps a branch to its last commit sha.
+`commits`, `pulls`, `reviewers` or `deleted`. Each item of `commits` has the
+`sha` of the commit, and a merge commit (a refresh) also has `merge`, the sha
+of its second parent. `comments` maps a pull request number to its comments,
+and `comment` adds one. `heads` maps a branch to its last commit sha.
 `permissions` maps a login of the host to its role on the repository (absent:
 "none"). To fake a pull request from a fork, set `repo.pulls[0]["fork"] = True`.
 Set `fail_on` to a method name to make that method raise RuntimeError.
@@ -52,6 +54,7 @@ class FakeRepo:
     fail_on: str | None = None
     _snapshots: dict[str, dict[str, bytes]] = field(default_factory=dict, repr=False)
     _parents: dict[str, str] = field(default_factory=dict, repr=False)
+    _merged: dict[str, str] = field(default_factory=dict, repr=False)
 
     def _maybe_fail(self, method: str) -> None:
         if self.fail_on == method:
@@ -64,12 +67,16 @@ class FakeRepo:
             return self.branches[ref]
         return self._snapshots.get(ref, self.files)
 
-    def _record(self, branch: str, parent: str) -> str:
-        """Give a sha to the new content of `branch`."""
+    def _record(self, branch: str, parent: str, merged: str | None = None) -> str:
+        """Give a sha to the new content of `branch`, and write it in the last
+        item of `commits`."""
         sha = secrets.token_hex(20)
         self.heads[branch] = sha
         self._snapshots[sha] = dict(self.branches[branch])
         self._parents[sha] = parent
+        if merged:
+            self._merged[sha] = merged
+        self.commits[-1]["sha"] = sha
         return sha
 
     def _sha(self, ref: str) -> str:
@@ -101,16 +108,28 @@ class FakeRepo:
 
     async def merge_base(self, base: str, head: str) -> str:
         self._maybe_fail("merge_base")
-        ancestors = self._ancestors(self._sha(base))
-        commits = self._ancestors(self._sha(head))
-        # A branch that the test filled has no history: the first commit of
-        # `head` then counts as one of its old commits.
-        return next((c for c in commits if c in ancestors), commits[-1])
+        ancestors = set(self._ancestors(self._sha(base)))
+        found = next(
+            (c for c in self._ancestors(self._sha(head)) if c in ancestors), None
+        )
+        if found:
+            return found
+        # A test that changes `files` by hand makes a base with no history. Then
+        # the start of `head` is the second parent of its last merge commit, or
+        # else the parent of its first commit.
+        sha = self._sha(head)
+        while sha not in self._merged and sha in self._parents:
+            sha = self._parents[sha]
+        return self._merged.get(sha, sha)
 
     def _ancestors(self, sha: str) -> list[str]:
-        out = [sha]
-        while out[-1] in self._parents:
-            out.append(self._parents[out[-1]])
+        """Each commit that `sha` reaches by any parent, the nearest first."""
+        out, todo = [], [sha]
+        while todo:
+            c = todo.pop(0)
+            if c not in out:
+                out.append(c)
+                todo += [p for p in (self._parents.get(c), self._merged.get(c)) if p]
         return out
 
     async def tree(self, ref: str) -> dict[str, str]:
@@ -201,6 +220,44 @@ class FakeRepo:
             }
         )
         return self._record(branch, head)
+
+    async def merge_commit(
+        self,
+        branch: str,
+        head: str,
+        base_sha: str,
+        files: Mapping[str, Source],
+        message: str,
+        *,
+        deletions: Sequence[str] = (),
+    ) -> str:
+        self._maybe_fail("merge_commit")
+        if self.heads.get(branch) != head:
+            raise BranchMoved(branch, head_sha=self.heads.get(branch, ""))
+        written = {p: self._bytes(content) for p, content in files.items()}
+        tree = {**self._tree(base_sha), **written}
+        for p in deletions:
+            del tree[p]
+        self.branches[branch] = tree
+        self.commits.append(
+            {
+                "branch": branch,
+                "head": head,
+                "merge": base_sha,
+                "message": message,
+                "files": written,
+                "deletions": list(deletions),
+            }
+        )
+        return self._record(branch, head, merged=base_sha)
+
+    async def comment(self, number: int, body: str) -> None:
+        self._maybe_fail("comment")
+        url = self._pull(number).get("url", "")
+        id_ = 1 + sum(len(c) for c in self.comments.values())
+        self.comments.setdefault(number, []).append(
+            CommentInfo(id_, "app[bot]", "Bot", body, f"{url}#c{id_}", "", "")
+        )
 
     def _pull(self, number: int) -> dict:
         if not 1 <= number <= len(self.pulls):

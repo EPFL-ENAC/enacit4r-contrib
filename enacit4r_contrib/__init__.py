@@ -26,10 +26,12 @@ from enacit4r_contrib.pipeline import (
 )
 from enacit4r_contrib.tables import (
     DuplicateIds,
+    TableConflict,
     TableError,
     TableMerge,
     duplicate_id_issues,
     merge_rows,
+    merge_table,
     table_ids,
 )
 
@@ -50,6 +52,7 @@ __all__ = [
     "Refused",
     "Report",
     "Sink",
+    "TableConflict",
     "TableError",
     "TableMerge",
     "Validator",
@@ -58,6 +61,7 @@ __all__ = [
     "get_contribution",
     "is_owner",
     "merge_rows",
+    "merge_table",
     "open_contributions",
     "read_contribution",
     "table_ids",

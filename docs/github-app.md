@@ -204,6 +204,24 @@ await repo.update_pull_body(number, body)
   file that the pull request changes. GitHub lists at most 3000 files.
 - `update_pull_body` replaces the body of the pull request.
 
+## Refresh a contribution
+
+A [refresh](refresh.md) repairs a contribution that is in conflict
+after a merge. It uses two more methods:
+
+- `merge_commit(branch, head, base_sha, files, message, deletions=())`
+  makes a commit with the tree of `base_sha` and the `files`. Its
+  parents are `head`, then `base_sha`. It moves the branch without
+  force, and raises `BranchMoved` if the branch is not at `head`. This
+  is three requests that write: a tree, a commit and the move.
+- `comment(number, body)` adds a comment to the pull request.
+
+The App needs no more permission for the refresh: "Contents" and "Pull
+requests" in write are enough. A merge commit that brings a changed
+workflow file from the base branch does not need the permission
+"Workflows". A refresh keeps the approvals of the pull request, and the
+new commit starts the CI with no click.
+
 ## Next step
 
 Read [Sinks](sinks.md) to see what the sink writes in the repository.

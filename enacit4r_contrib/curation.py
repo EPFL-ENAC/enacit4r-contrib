@@ -1,5 +1,5 @@
-"""The routes of a review page: the open contributions, one contribution, and
-one of its files.
+"""The routes of a review page: the open contributions, one contribution, one
+of its files, and the refresh of one contribution.
 
     app.include_router(curation_router(repo, base="main", identity=identity))
 
@@ -27,6 +27,7 @@ from enacit4r_contrib.contributions import (
 )
 from enacit4r_contrib.issues import Issue
 from enacit4r_contrib.pipeline import Person
+from enacit4r_contrib.refresh import refresh_one
 from enacit4r_contrib.repo import Contribution, Repo
 
 if TYPE_CHECKING:
@@ -130,7 +131,8 @@ def curation_router(
     lfs: "LfsStore | None" = None,
 ) -> APIRouter:
     """GET /contributions (curators), GET /contributions/{number} and
-    GET /contributions/{number}/files/{path} (the owner and the curators).
+    GET /contributions/{number}/files/{path} (the owner and the curators), and
+    POST /contributions/{number}/refresh (curators).
 
     identity: the same FastAPI dependency as for `contribution_router`. A
     visitor gets 401, a person without the right 403.
@@ -223,6 +225,29 @@ def curation_router(
             log.exception("could not read %s of #%s", path, number)
             return _detail(502, "Could not read the file")
         return StreamingResponse(_stream(first, chunks), headers=headers)
+
+    @router.post("/contributions/{number:int}/refresh")
+    async def refresh(number: int, person: Person | None = Depends(identity)):
+        try:
+            if not signed_in(person).curator:
+                raise _Answer(403, "Only a curator can refresh a contribution")
+        except _Answer as e:
+            return e.response
+        try:
+            done = await refresh_one(repo, number, base=base, prefixes=(branch_prefix,))
+        except NotAContribution as e:
+            return _detail(404, str(e))
+        except Exception:
+            log.exception("could not refresh #%s", number)
+            return _detail(502, "Could not refresh the contribution")
+        if done.outcome == "refreshed":
+            listed.clear()  # it has the old head sha
+        return {
+            "number": done.number,
+            "outcome": done.outcome,
+            "head_sha": done.head_sha,
+            "issues": [asdict(i) for i in done.issues],
+        }
 
     return router
 

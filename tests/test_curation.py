@@ -186,3 +186,57 @@ async def test_a_failure_of_the_host_is_502():
     assert (await c.get("/contributions")).status_code == 502
     repo.fail_on = "tree"
     assert (await c.get("/contributions/1")).status_code == 502
+
+
+async def test_the_refresh_route_is_for_a_curator(monkeypatch):
+    monkeypatch.setattr(curation, "monotonic", lambda: 1000.0)
+    repo, sink = await opened()
+    await sink.submit({"data/a.csv": b"id,x\n2,c\n"}, ADA, Report([]))
+    pull = repo.pulls[1]
+    repo.files = dict(repo.branches[pull["branch"]])  # merge the second one
+    pull["open"] = False
+    old = repo.heads[repo.pulls[0]["branch"]]
+    c = client(repo, CURATOR)
+    assert (await c.get("/contributions")).json()[0]["head_sha"] == old
+    assert (
+        await client(repo, None).post("/contributions/1/refresh")
+    ).status_code == 401
+    assert (
+        await client(repo, OWNER).post("/contributions/1/refresh")
+    ).status_code == 403
+    r = await c.post("/contributions/1/refresh")
+    assert r.status_code == 200
+    new = repo.heads[repo.pulls[0]["branch"]]
+    assert r.json() == {
+        "number": 1,
+        "outcome": "refreshed",
+        "head_sha": new,
+        "issues": [],
+    }
+    # The list is read again, with the new head.
+    assert (await c.get("/contributions")).json()[0]["head_sha"] == new
+    r = await c.post("/contributions/1/refresh")
+    assert r.json()["outcome"] == "current"
+    assert (await c.post("/contributions/2/refresh")).status_code == 404
+
+
+async def test_the_refresh_route_gives_the_conflict_and_404_for_a_withdrawal():
+    repo, sink = await opened()
+
+    async def make(base, taken):
+        return Changes({"data/a.csv": b"id,x\n0,gone\n"})
+
+    await sink.propose("withdraw/0", make, title="Withdraw 0")
+    repo.files["data/a.csv"] += b"1,other\n"
+    c = client(repo, CURATOR)
+    assert (await c.post("/contributions/2/refresh")).status_code == 404
+    r = await c.post("/contributions/1/refresh")
+    assert r.status_code == 200
+    body = r.json()
+    assert (
+        body["outcome"] == "conflict"
+        and body["head_sha"] == repo.heads[repo.pulls[0]["branch"]]
+    )
+    assert [(i["file"], i["value"]) for i in body["issues"]] == [("data/a.csv", "1")]
+    repo.fail_on = "merge_base"
+    assert (await c.post("/contributions/1/refresh")).status_code == 502

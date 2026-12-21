@@ -168,9 +168,15 @@ The route takes `multipart/form-data`, with no contributor field:
 | 502    | `{"detail": str}`                           | The git host or the LFS server failed. Nothing changed |
 | 503    | `{"detail": str}`                           | The router has `enabled=False`             |
 
-After a 409, `head_sha` is the head of the branch now, and `reason` is
-`edited`: someone changed the contribution. Tell the person, and load
-the contribution again.
+After a 409, `head_sha` is the head of the branch now. `reason` tells
+why the branch moved:
+
+- `refreshed`: each commit since your `head_sha` is a
+  [refresh](refresh.md). The rows of the person did not change. Keep
+  what the person typed, take the new `head_sha`, and send again with
+  no question.
+- `edited`: someone changed the contribution. Tell the person, and load
+  the contribution again.
 
 Keep the `head_sha` of a 200 answer for the next edit.
 

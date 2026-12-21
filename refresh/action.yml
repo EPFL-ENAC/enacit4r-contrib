@@ -1,0 +1,44 @@
+name: enacit4r-contrib refresh
+description: >
+  Refresh the open contributions of a data repository: add a merge commit
+  with the rows of the base branch, so that GitHub sees no conflict. It needs
+  no checkout. It runs `python -m enacit4r_contrib.refresh` from the version
+  of the library that the workflow names.
+inputs:
+  token:
+    description: >
+      A token that can write the contents and the pull requests, the token of
+      the GitHub App. With the default token of the workflow, the CI of the
+      new commit waits for a click.
+    required: true
+  base:
+    description: The base branch of the contributions.
+    required: true
+  number:
+    description: One pull request to refresh now. Empty for all of them.
+    default: ""
+  repo:
+    description: The data repository, owner/name.
+    default: ${{ github.repository }}
+  host:
+    description: The class of the git host, module:Class.
+    default: enacit4r_contrib.github:GitHubRepo
+runs:
+  using: composite
+  steps:
+    - uses: astral-sh/setup-uv@v6
+      with:
+        python-version: "3.12"
+        enable-cache: false
+    - shell: bash
+      run: |
+        root="$(cd "$GITHUB_ACTION_PATH/.." && pwd)"
+        uv run --no-project --with "enacit4r-contrib[github] @ file://$root" \
+          python -m enacit4r_contrib.refresh \
+          --host "$HOST" --repo "$REPO" --base "$BASE" --number "$NUMBER"
+      env:
+        CONTRIB_TOKEN: ${{ inputs.token }}
+        HOST: ${{ inputs.host }}
+        REPO: ${{ inputs.repo }}
+        BASE: ${{ inputs.base }}
+        NUMBER: ${{ inputs.number }}

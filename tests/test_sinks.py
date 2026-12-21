@@ -15,8 +15,10 @@ from enacit4r_contrib import (
     Report,
 )
 from enacit4r_contrib.bundle import FileBundle, kept_files, source
+from enacit4r_contrib.contributions import read_contribution
 from enacit4r_contrib.ingest import IngestError, Plan, next_number
 from enacit4r_contrib.prepare import Changes, merge_tables
+from enacit4r_contrib.refresh import refresh_one
 from enacit4r_contrib.repo import Blob, BranchMoved, blob_sha
 from enacit4r_contrib.sinks import PullReceipt, PullRequestSink, build_pr_body, slug
 from enacit4r_contrib.tables import TableError
@@ -945,3 +947,80 @@ async def test_the_body_keeps_the_contributor_and_a_failed_body_is_not_an_error(
     repo.fail_on = "update_pull_body"
     _, receipt = await edit(s, receipt, {"data/a.csv": b"id\n1\n"})
     assert receipt is not None and repo.pulls[0]["body"] == body
+
+
+# A save after a refresh.
+
+
+async def merged_and_refreshed(repo):
+    """The first contribution, after the merge of a second one and a refresh."""
+    s, first = await opened(repo)
+    await s.submit({"data/a.csv": b"id\n2\n"}, ADA, EMPTY)
+    merge(repo, 2)
+    return s, first
+
+
+async def test_a_save_after_a_refresh_gets_refreshed_then_works():
+    repo = fake()
+    s, first = await merged_and_refreshed(repo)
+    assert (await refresh_one(repo, 1, base="main")).outcome == "refreshed"
+    branch = repo.pulls[0]["branch"]
+    with pytest.raises(BranchMoved) as e:
+        await edit(s, first, {"data/a.csv": b"id\n1\n3\n"})
+    assert (e.value.reason, e.value.head_sha) == ("refreshed", repo.heads[branch])
+    # The page takes the new head and sends again, without a question.
+    _, receipt = await s.update(
+        1, e.value.head_sha, {"data/a.csv": b"id\n1\n3\n"}, OWNER, check=no_issue
+    )
+    assert tree(repo, receipt)["data/a.csv"] == b"id\n0\n2\n1\n3\n"
+    detail = await read_contribution(repo, 1, base="main")
+    assert detail.tables["data/a.csv"].ids == ["1", "3"]
+
+
+async def test_an_edit_since_the_head_that_the_person_saw_is_edited():
+    repo = fake()
+    s, first = await opened(repo)
+    _, second = await edit(s, first, {"data/a.csv": b"id\n1\n4\n"}, CURATOR)
+    await s.submit({"data/a.csv": b"id\n2\n"}, ADA, EMPTY)
+    merge(repo, 2)
+    assert (await refresh_one(repo, 1, base="main")).outcome == "refreshed"
+    with pytest.raises(BranchMoved) as e:
+        await edit(s, first, BUNDLE)  # an edit, then a refresh
+    assert e.value.reason == "edited"
+    with pytest.raises(BranchMoved) as e:
+        await edit(s, second, BUNDLE)  # only a refresh
+    assert e.value.reason == "refreshed"
+
+
+async def test_a_refresh_during_the_edit_gives_refreshed():
+    repo = fake()
+    s, first = await merged_and_refreshed(repo)
+
+    async def refreshes(bundle, base, taken):
+        await refresh_one(repo, 1, base="main")
+        return await merge_tables(bundle, base, taken)
+
+    s.prepare = refreshes
+    with pytest.raises(BranchMoved) as e:
+        await edit(s, first, BUNDLE)
+    branch = repo.pulls[0]["branch"]
+    assert (e.value.reason, e.value.head_sha) == ("refreshed", repo.heads[branch])
+
+
+async def test_the_reason_is_edited_when_the_commits_can_not_be_read():
+    repo = fake()
+    s, first = await merged_and_refreshed(repo)
+    await refresh_one(repo, 1, base="main")
+    read = repo.pull_commits
+    calls = []
+
+    async def fails_the_second_time(number):
+        calls.append(number)
+        if len(calls) == 2:
+            raise RuntimeError("down")
+        return await read(number)
+
+    repo.pull_commits = fails_the_second_time
+    with pytest.raises(BranchMoved) as e:
+        await edit(s, first, BUNDLE)
+    assert e.value.reason == "edited"

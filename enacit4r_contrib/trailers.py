@@ -9,6 +9,8 @@ SUBMITTED_BY = "Submitted-by"
 SUBMITTER_ID = "Submitter-id"
 INSTITUTION = "Institution"
 ORCID = "ORCID"
+REFRESHED_FROM = "Refreshed-from"
+"""The trailer of a refresh: the head of the branch before it."""
 
 _TRAILER = re.compile(r"^([A-Za-z0-9-]+):[ \t]*(.*)$")
 

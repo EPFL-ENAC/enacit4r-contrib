@@ -147,6 +147,7 @@ async def test_fake_repo_branch_commit_carries_base_files():
         "message": "msg",
         "files": {"new.csv": b"1"},
         "deletions": [],
+        "sha": sha,
     }
     with pytest.raises(BranchExists):
         await repo.create_branch_commit("b1", "main", {}, "again")
